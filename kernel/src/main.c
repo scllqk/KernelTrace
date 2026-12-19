@@ -64,7 +64,7 @@ static long ktrace_exit(void *__user reserved) {
 }
 
 KPM_NAME("ktrace");
-KPM_VERSION("0.1.0");
+KPM_VERSION("0.1.1");
 KPM_LICENSE("GPL v2");
 KPM_AUTHOR("yuuki");
 KPM_DESCRIPTION("ARM64 kernel single-step instruction tracer");

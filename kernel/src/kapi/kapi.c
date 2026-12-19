@@ -7,6 +7,7 @@
 #include <linux/errno.h>
 #include <linux/sched.h>
 #include <linux/string.h>
+#include <asm/current.h>
 #include <log.h>
 
 static struct kt_kapi_ctx g_kapi;
@@ -81,6 +82,48 @@ static int resolve_symbols(void) {
 	return 0;
 }
 
+static void resolve_task_pid_offsets(void) {
+	const uint8_t *task = (const uint8_t *)current;
+	int32_t expect_pid;
+	int32_t expect_tgid;
+	uint32_t off;
+	uint32_t matches = 0;
+	int32_t pid_off = -1;
+	int32_t tgid_off = -1;
+
+	if (!task || !g_kapi.syms.task_pid_nr_ns)
+		return;
+	if (g_kapi.pid_offset >= 0 && g_kapi.tgid_offset >= 0)
+		return;
+
+	expect_pid = g_kapi.syms.task_pid_nr_ns((struct task_struct *)task,
+		KT_PIDTYPE_PID, 0);
+	expect_tgid = g_kapi.syms.task_pid_nr_ns((struct task_struct *)task,
+		KT_PIDTYPE_TGID, 0);
+	if (expect_pid <= 0 || expect_tgid <= 0)
+		return;
+
+	for (off = 0; off + sizeof(int32_t) * 2u <= KT_TASK_SCAN_LIMIT;
+	     off += sizeof(int32_t)) {
+		int32_t pid = *(const int32_t *)(task + off);
+		int32_t tgid = *(const int32_t *)(task + off + sizeof(int32_t));
+
+		if (pid == expect_pid && tgid == expect_tgid) {
+			matches++;
+			if (matches == 1u) {
+				pid_off = (int32_t)off;
+				tgid_off = (int32_t)(off + sizeof(int32_t));
+			}
+		}
+	}
+	if (matches == 1u) {
+		g_kapi.pid_offset = pid_off;
+		g_kapi.tgid_offset = tgid_off;
+	}
+	logi("task pid scan matches=%u pid_off=%d tgid_off=%d\n",
+		matches, pid_off, tgid_off);
+}
+
 int kapi_init(void) {
 	memset(&g_kapi, 0, sizeof(g_kapi));
 	memset(g_cpu_mpidr_map, 0, sizeof(g_cpu_mpidr_map));
@@ -120,6 +163,9 @@ int kapi_init(void) {
 	int rc = resolve_symbols();
 	if (rc)
 		return rc;
+
+	if (g_kapi.pid_offset < 0 || g_kapi.tgid_offset < 0)
+		resolve_task_pid_offsets();
 
 	if ((g_kapi.pid_offset < 0 || g_kapi.tgid_offset < 0) &&
 	    !g_kapi.syms.task_pid_nr_ns) {

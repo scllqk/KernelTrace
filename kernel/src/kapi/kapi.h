@@ -7,6 +7,7 @@
 
 #define KT_MAX_CPU_MAP 16u
 #define KT_MPIDR_FAST_SIZE 256u
+#define KT_TASK_SCAN_LIMIT 0x4000u
 #define KT_PIDTYPE_PID 0
 #define KT_PIDTYPE_TGID 1
 #define KT_DAIF_IRQ_MASK (1ULL << 7)
