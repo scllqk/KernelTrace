@@ -21,7 +21,7 @@ jobs:
           curl -fsSL https://codeload.github.com/bmax121/KernelPatch/tar.gz/cccf06f67a0522ed122b524f0e3f6740154e3899 -o kp.tar.gz
           mkdir -p KernelPatch
           tar -xzf kp.tar.gz --strip-components=1 -C KernelPatch
-          test -f KernelPatch/kernel/patch/include/hook.h
+          test -f KernelPatch/kernel/include/hook.h
 
       - name: Install Android NDK r28c
         run: |
