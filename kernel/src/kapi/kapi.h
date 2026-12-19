@@ -47,6 +47,7 @@ typedef void (*kt_on_each_cpu_fn_t)(kt_smp_call_fn_t func, void *info, int wait)
 typedef int (*kt_task_work_add_fn_t)(struct task_struct *task,
 	struct kt_callback_head *work, int notify);
 typedef void (*kt_msleep_fn_t)(unsigned int msecs);
+typedef void (*kt_fpsimd_fn_t)(void);
 
 struct kt_spinlock {
 	uint32_t held;
@@ -74,6 +75,8 @@ struct kt_kapi_syms {
 	kt_on_each_cpu_fn_t smp_call_function;
 	kt_task_work_add_fn_t task_work_add;
 	kt_msleep_fn_t msleep;
+	kt_fpsimd_fn_t fpsimd_restore_current_state;
+	kt_fpsimd_fn_t fpsimd_save;
 };
 
 struct kt_kapi_ctx {

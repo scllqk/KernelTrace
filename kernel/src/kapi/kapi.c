@@ -10,6 +10,8 @@
 #include <asm/current.h>
 #include <log.h>
 
+#include "arch/fpsimd.h"
+
 static struct kt_kapi_ctx g_kapi;
 static uint64_t g_cpu_mpidr_map[KT_MAX_CPU_MAP];
 static uint8_t g_mpidr_fast[KT_MPIDR_FAST_SIZE];
@@ -67,6 +69,10 @@ static int resolve_symbols(void) {
 		(kt_task_work_add_fn_t)kallsyms_lookup_name("task_work_add");
 	g_kapi.syms.msleep =
 		(kt_msleep_fn_t)kallsyms_lookup_name("msleep");
+	g_kapi.syms.fpsimd_restore_current_state =
+		(kt_fpsimd_fn_t)kallsyms_lookup_name("fpsimd_restore_current_state");
+	g_kapi.syms.fpsimd_save =
+		(kt_fpsimd_fn_t)kallsyms_lookup_name("fpsimd_save");
 
 	if (!g_kapi.syms.single_step_handler ||
 	    !g_kapi.syms.breakpoint_handler ||
@@ -174,6 +180,9 @@ int kapi_init(void) {
 		loge("unable to resolve task pid/tgid access\n");
 		return -ENOENT;
 	}
+
+	if (g_kapi.fpsimd_offset < 0)
+		fpsimd_resolve_offset(&g_kapi);
 
 	const uint32_t *nr_cpus_ptr = (const uint32_t *)kallsyms_lookup_name("nr_cpu_ids");
 	uint32_t nr_cpus = nr_cpus_ptr ? *nr_cpus_ptr : KT_MAX_CPU_MAP;
