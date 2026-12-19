@@ -1,0 +1,65 @@
+name: Build KernelTrace
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build curl unzip
+
+      - name: Fetch KernelPatch
+        run: |
+          curl -fsSL https://codeload.github.com/bmax121/KernelPatch/tar.gz/cccf06f67a0522ed122b524f0e3f6740154e3899 -o kp.tar.gz
+          mkdir -p KernelPatch
+          tar -xzf kp.tar.gz --strip-components=1 -C KernelPatch
+          test -f KernelPatch/kernel/patch/include/hook.h
+
+      - name: Install Android NDK r28c
+        run: |
+          curl -fsSL https://dl.google.com/android/repository/android-ndk-r28c-linux.zip -o ndk.zip
+          unzip -q ndk.zip -d "$RUNNER_TEMP"
+          NDK="$RUNNER_TEMP/android-ndk-r28c"
+          test -d "$NDK"
+          echo "NDK=$NDK" >> "$GITHUB_ENV"
+
+      - name: Build ktrace.kpm
+        run: |
+          cmake -S kernel -B build/kernel -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-24 \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DKP_DIR="$GITHUB_WORKSPACE/KernelPatch"
+          cmake --build build/kernel --target ktrace -j"$(nproc)"
+
+      - name: Build ktrace user tool
+        run: |
+          cmake -S user -B build/user -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-24 \
+            -DCMAKE_BUILD_TYPE=Release
+          cmake --build build/user -j"$(nproc)"
+
+      - name: Collect artifacts
+        run: |
+          mkdir -p out
+          cp build/kernel/ktrace.kpm out/
+          cp build/user/ktrace out/
+          sha256sum out/* > out/sha256sums.txt
+          file out/ktrace
+          ls -lh out
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ktrace-arm64
+          path: out/
