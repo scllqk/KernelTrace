@@ -107,7 +107,6 @@ void tracer_exit(void) {
 	tracer_stop();
 	hooks_uninstall();
 	engine_wait_bp_idle(0u);
-	kapi_sync_rcu();
 }
 
 static int validate_config(const struct ktrace_config_req *cfg) {

@@ -54,6 +54,7 @@ err_kapi:
 static long ktrace_exit(void *__user reserved) {
 	(void)reserved;
 
+	kapi_exit_begin();
 	control_exit();
 	tracer_exit();
 	hwbp_exit();
@@ -64,7 +65,7 @@ static long ktrace_exit(void *__user reserved) {
 }
 
 KPM_NAME("ktrace");
-KPM_VERSION("0.1.1");
+KPM_VERSION("0.1.2");
 KPM_LICENSE("GPL v2");
 KPM_AUTHOR("yuuki");
 KPM_DESCRIPTION("ARM64 kernel single-step instruction tracer");

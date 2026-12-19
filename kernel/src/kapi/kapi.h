@@ -91,6 +91,8 @@ struct kt_kapi_ctx {
 
 int kapi_init(void);
 void kapi_exit(void);
+void kapi_exit_begin(void);
+int kapi_in_exit(void);
 const struct kt_kapi_ctx *kapi_get(void);
 uint32_t kapi_cpu_count(void);
 

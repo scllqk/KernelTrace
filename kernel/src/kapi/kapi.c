@@ -13,6 +13,7 @@
 static struct kt_kapi_ctx g_kapi;
 static uint64_t g_cpu_mpidr_map[KT_MAX_CPU_MAP];
 static uint8_t g_mpidr_fast[KT_MPIDR_FAST_SIZE];
+static uint32_t g_kapi_exiting;
 
 static void *lookup_pair(const char *first, const char *second) {
 	void *addr = (void *)kallsyms_lookup_name(first);
@@ -128,6 +129,7 @@ int kapi_init(void) {
 	memset(&g_kapi, 0, sizeof(g_kapi));
 	memset(g_cpu_mpidr_map, 0, sizeof(g_cpu_mpidr_map));
 	memset(g_mpidr_fast, 0xff, sizeof(g_mpidr_fast));
+	__atomic_store_n(&g_kapi_exiting, 0u, __ATOMIC_RELEASE);
 
 	g_kapi.kernel_version = kver;
 	g_kapi.pid_offset = task_struct_offset.pid_offset;
@@ -192,6 +194,14 @@ int kapi_init(void) {
 void kapi_exit(void) {
 	g_kapi.ready = 0;
 	kapi_btf_exit(&g_kapi.btf);
+}
+
+void kapi_exit_begin(void) {
+	__atomic_store_n(&g_kapi_exiting, 1u, __ATOMIC_RELEASE);
+}
+
+int kapi_in_exit(void) {
+	return __atomic_load_n(&g_kapi_exiting, __ATOMIC_ACQUIRE);
 }
 
 const struct kt_kapi_ctx *kapi_get(void) {
@@ -438,7 +448,7 @@ int kapi_fd_basename(int32_t fd, char *out, size_t out_size) {
 }
 
 int kapi_can_sleep_bp(void) {
-	return g_kapi.syms.task_work_add && g_kapi.syms.msleep;
+	return !kapi_in_exit() && g_kapi.syms.task_work_add && g_kapi.syms.msleep;
 }
 
 int kapi_task_work_add_resume(struct task_struct *task, struct kt_callback_head *work) {

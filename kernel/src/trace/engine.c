@@ -884,6 +884,7 @@ void engine_arm_current(uint64_t entry_pc, int32_t tid) {
 
 void engine_wait_bp_idle(uint32_t max_wait_ms) {
 	uint32_t waited = 0;
+	uint32_t spins = 0;
 
 	while (__atomic_load_n(&g_bp_inflight, __ATOMIC_ACQUIRE) != 0) {
 		if (max_wait_ms && waited >= max_wait_ms)
@@ -892,8 +893,10 @@ void engine_wait_bp_idle(uint32_t max_wait_ms) {
 			kapi_msleep(1u);
 			waited++;
 		} else {
-			kapi_sync_rcu();
-			break;
+			kapi_cpu_relax();
+			spins++;
+			if (spins >= 1000000u)
+				break;
 		}
 	}
 }

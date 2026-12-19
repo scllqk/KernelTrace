@@ -188,8 +188,13 @@ void hooks_uninstall(void) {
 	}
 	g_hooks_installed = 0;
 
-	kapi_sync_rcu();
+	{
+		uint32_t spins = 0;
 
-	while (__atomic_load_n(&g_hook_state, __ATOMIC_ACQUIRE) != KT_HOOKS_CLOSED)
-		kapi_sync_rcu();
+		while (__atomic_load_n(&g_hook_state, __ATOMIC_ACQUIRE) != KT_HOOKS_CLOSED &&
+		       spins < 1000000u) {
+			kapi_cpu_relax();
+			spins++;
+		}
+	}
 }

@@ -208,9 +208,8 @@ void control_exit(void) {
 		g_prctl_hooked = 0;
 		g_prctl_is_fp = 0;
 	}
-	kapi_sync_rcu();
 	while (__atomic_load_n(&g_rpc_active, __ATOMIC_ACQUIRE))
-		__atomic_signal_fence(__ATOMIC_ACQUIRE);
+		kapi_cpu_relax();
 }
 
 static void write_ctl_msg(char *__user out_msg, int outlen, const char *msg) {
