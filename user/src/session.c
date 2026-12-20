@@ -178,11 +178,17 @@ static void consume(struct kt_session *s, const struct kt_options *o) {
 	uint32_t filled = 0;
 	uint32_t idle = 0;
 	uint32_t flushes = 0;
+	uint32_t commit_limit = KT_CHUNK_BYTES - 1024u * 1024u;
 	uint8_t *buf = kt_writer_acquire(writer, &idx);
 	int running = 1;
 	int draining = 0;
 	int stopped = 0;
 
+	if (s->shard_mb) {
+		uint64_t shard_limit = (uint64_t)s->shard_mb * 1024u * 1024u;
+		if (shard_limit < commit_limit)
+			commit_limit = (uint32_t)shard_limit;
+	}
 	boost_consumer_sched();
 
 	while (buf) {
@@ -286,7 +292,7 @@ static void consume(struct kt_session *s, const struct kt_options *o) {
 			}
 			flushes = 0;
 		}
-		if (filled >= KT_CHUNK_BYTES - 1024u * 1024u || (filled && idle == 25)) {
+		if (filled >= commit_limit || (filled && idle == 25)) {
 			kt_writer_commit(writer, idx, filled);
 			filled = 0;
 			buf = kt_writer_acquire(writer, &idx);
