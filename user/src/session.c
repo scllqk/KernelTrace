@@ -45,6 +45,21 @@ static void print_start(const struct kt_session *s, const struct kt_options *o) 
 		fflush(stdout);
 		return;
 	}
+	if (!o->has_entry && !o->entry_sym && o->bp_count && !o->watch_count) {
+		uint32_t i;
+		printf("breakpoints pid=%d module=%s base=0x%llx rules=%u",
+			o->pid, o->so_name, (unsigned long long)s->header.module_base,
+			o->bp_count);
+		for (i = 0; i < o->bp_count; i++)
+			printf(" bp%u=0x%llx%s", i,
+				(unsigned long long)o->bp_specs[i].value,
+				(o->bp_specs[i].flags & KTRACE_BP_FLAG_ABS) ? "/abs" : "");
+		printf(" lossless=%d buf=%uMB -> %s\n",
+			!(o->flags & KTRACE_CFG_NO_LOSSLESS),
+			s->output.writer.chunk_count * KT_CHUNK_MB, o->out_path);
+		fflush(stdout);
+		return;
+	}
 	if (o->flags & KTRACE_CFG_DEFERRED_MMAP) {
 		printf("armed deferred uid=%u match=%s file_off=0x%llx seg_va=0x%llx entry_off=0x%llx ",
 			cfg->target_uid, cfg->match_name,
