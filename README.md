@@ -24,9 +24,11 @@ KernelTrace 是一套面向 Android ARM64 的指令级跟踪与分析工具，�
 | `ktrace` | Android ARM64 · 设备端采集 CLI（生成 `.ktr`） |
 | `cortex-cli-mac-arm64` | macOS Apple Silicon · Cortex 离线分析 CLI（可重命名为 `cortex`） |
 | `cortex-gui-mac-arm64` | macOS Apple Silicon · Cortex 可视化分析 GUI |
+| `cortex-cli-win-x64.exe` | Windows x64 · Cortex 离线分析 CLI |
+| `cortex-gui-win-x64.exe` | Windows x64 · Cortex 可视化分析 GUI（需系统已安装 WebView2 运行时） |
 | `sha256sums.txt` | 以上附件的 SHA-256 校验和 |
 
-**配套要求**：`ktrace.kpm` 与 `ktrace` 必须使用同一版本（本页命令以 v0.1.7 为准）；分析 0.1.7 生成的分片、gzip `.ktr.gz` 或使用新增过滤/停止原因时，请使用同版本 Cortex。macOS 附件为 ad-hoc 签名且未经 Apple 公证，如被 Gatekeeper 拦截可执行 `xattr -d com.apple.quarantine <文件>`。本版本未附带 Windows 构建（Cortex 源码可在 Windows x64 上构建，GUI 需 WebView2）。
+**配套要求**：`ktrace.kpm` 与 `ktrace` 必须使用同一版本（本页命令以 v0.1.7 为准）；分析 0.1.7 生成的分片、gzip `.ktr.gz` 或使用新增过滤/停止原因时，请使用同版本 Cortex。macOS 附件为 ad-hoc 签名且未经 Apple 公证，如被 Gatekeeper 拦截可执行 `xattr -d com.apple.quarantine <文件>`。Windows 附件为未签名的独立 `.exe`，可能触发 SmartScreen 提示；GUI 需系统已安装 WebView2 运行时。Windows 版本由 GitHub Actions 的 `windows-latest` 构建，CLI 已做 `--help` 与 `--api 1 schema` 启动冒烟测试。
 
 设备端加载与检查（需要已安装 KernelPatch；`kpatch` 路径按实际环境调整）：
 
@@ -37,7 +39,7 @@ adb shell su -c '/data/adb/modules/KPatch-Next/bin/kpatch kpm load /data/local/t
 adb shell su -c '/data/local/tmp/ktrace status'
 ```
 
-Cortex 附件可直接运行，例如 `./cortex-cli-mac-arm64 info demo.ktr`（下文示例中的 `cortex` 即对应 CLI 附件）。
+Cortex 附件可直接运行，例如 macOS `./cortex-cli-mac-arm64 info demo.ktr`，或 Windows `cortex-cli-win-x64.exe info demo.ktr`（下文示例中的 `cortex` 即对应 CLI 附件）。
 
 ## ktrace · 设备端采集
 
