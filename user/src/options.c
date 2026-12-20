@@ -399,6 +399,19 @@ static int parse_cond_op(const char *s, uint8_t *op) {
 	return 1;
 }
 
+static void trim_inplace(char *s) {
+	char *p = s;
+	size_t n;
+
+	while (*p && isspace((unsigned char)*p))
+		p++;
+	n = strlen(p);
+	while (n > 0 && isspace((unsigned char)p[n - 1]))
+		p[--n] = '\0';
+	if (p != s)
+		memmove(s, p, n + 1u);
+}
+
 static int parse_cond_operand(const char *left, struct kt_cond_spec *spec) {
 	if (!strcmp(left, "pc")) {
 		spec->kind = KTRACE_COND_PC;
@@ -406,9 +419,9 @@ static int parse_cond_operand(const char *left, struct kt_cond_spec *spec) {
 	}
 	if (!strncmp(left, "mem32[", 6) || !strncmp(left, "mem64[", 6)) {
 		char inner[128];
-		size_t n;
 		const char *inside;
 		const char *end;
+		size_t n;
 		int is32 = left[3] == '3';
 		uint8_t reg = 0;
 		int32_t off = 0;
@@ -422,24 +435,12 @@ static int parse_cond_operand(const char *left, struct kt_cond_spec *spec) {
 			return 0;
 		memcpy(inner, inside, n);
 		inner[n] = '\0';
+		trim_inplace(inner);
 		if (end[1])
 			return 0;
 		spec->kind = is32 ? KTRACE_COND_MEM32 : KTRACE_COND_MEM64;
-		if ((inner[0] == 'x' || inner[0] == 'X') &&
-		    !isalnum((unsigned char)inner[2]) && inner[2] != '_') {
-			if (inner[1] < '0' || inner[1] > '9')
-				return 0;
-		} else if (inner[0] == 'x' || inner[0] == 'X' ||
+		if (inner[0] == 'x' || inner[0] == 'X' ||
 		    !strncmp(inner, "sp", 2) || !strncmp(inner, "lr", 2)) {
-		} else {
-			uint64_t abs = 0;
-			if (!parse_imm_u64(inner, &abs))
-				return 0;
-			spec->addr = abs;
-			spec->flags &= (uint8_t)~KTRACE_COND_FLAG_ADDR_REG;
-			return 1;
-		}
-		{
 			const char *q = inner;
 			size_t rn = 0;
 			while (isalnum((unsigned char)q[rn]) || q[rn] == '_')
@@ -454,6 +455,14 @@ static int parse_cond_operand(const char *left, struct kt_cond_spec *spec) {
 			spec->reg = reg;
 			spec->addr = (uint64_t)(int64_t)off;
 			spec->flags |= KTRACE_COND_FLAG_ADDR_REG;
+			return 1;
+		}
+		{
+			uint64_t abs = 0;
+			if (!parse_imm_u64(inner, &abs))
+				return 0;
+			spec->addr = abs;
+			spec->flags &= (uint8_t)~KTRACE_COND_FLAG_ADDR_REG;
 			return 1;
 		}
 	}
@@ -514,6 +523,8 @@ static int parse_cond_spec(const char *arg, struct kt_cond_spec *spec) {
 	memcpy(left, buf, llen);
 	left[llen] = '\0';
 	memcpy(right, op_pos + (opbuf[1] ? 2 : 1), rlen + 1u);
+	trim_inplace(left);
+	trim_inplace(right);
 	if (!parse_cond_op(opbuf, &spec->op))
 		return 0;
 	if (!parse_imm_u64(right, &value))
@@ -804,7 +815,8 @@ int kt_parse_options(int argc, char **argv, struct kt_options *o) {
 	if (o->watch_count) {
 		if (!o->pid || (o->flags & (KTRACE_CFG_DEFERRED_MMAP |
 		    KTRACE_CFG_MODULE_MODE | KTRACE_CFG_ONCE | KTRACE_CFG_NO_FOLLOW)) ||
-		    o->has_entry || o->entry_sym || o->max_calls || o->max_steps)
+		    o->has_entry || o->entry_sym || o->max_calls || o->max_steps ||
+		    o->cond_count || o->bp_count)
 			return invalid("--watch");
 	} else if (o->watch_dump_set) {
 		return invalid("--watch-dump");
