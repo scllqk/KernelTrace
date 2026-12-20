@@ -31,7 +31,11 @@ impl Context {
 	}
 
 	pub(super) fn try_archive(&self) -> Result<bool> {
-		let path = self.path.with_extension("atr");
+		let mut path = self.path.clone();
+		if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("gz")) {
+			path.set_extension("");
+		}
+		path.set_extension("atr");
 		let Ok(stamp) = Stamp::read(&path) else {
 			self.reuse.set("missing");
 			return Ok(false);

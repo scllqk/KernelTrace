@@ -76,7 +76,7 @@ fn corrupt(e: cortex_core::CortexError, raw: u64, offset: u64) -> Error {
 }
 
 fn bytes(ctx: &Context, q: &Query) -> Result<Page> {
-	let mut file = File::open(&ctx.path)?;
+	let mut file = File::open(&ctx.read_path)?;
 	let size = file.metadata()?.len();
 	let start = q.u("byte_offset").unwrap_or(0);
 	let length = q.u("byte_length").unwrap_or(size.saturating_sub(start));
@@ -119,7 +119,7 @@ fn bytes(ctx: &Context, q: &Query) -> Result<Page> {
 
 fn sections(ctx: &Context, q: &Query) -> Result<Page> {
 	let ktr = ctx.ktr()?;
-	let mut file = File::open(&ctx.path)?;
+	let mut file = File::open(&ctx.read_path)?;
 	let mut page = Page::new(json!({"unit":"section"}));
 	let footer = ktr.footer.as_ref();
 	let count = footer.map_or(0, |f| u64::from(f.tlv_count));

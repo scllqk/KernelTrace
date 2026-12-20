@@ -2,6 +2,7 @@
 #include "client.h"
 
 #include <stdio.h>
+#include <sys/stat.h>
 
 static const char *reason_name(uint32_t reason) {
 	switch (reason) {
@@ -190,7 +191,7 @@ int kt_finish(struct kt_session *s, const struct kt_options *o) {
 		if (s->shard_mb)
 			meta.produced_bytes = final_received;
 		rc = kt_output_finish(&s->output, &s->header, &meta, &s->maps, o->include_syms,
-			final_received, &stats);
+			final_received, &stats, o->gzip, o->gzip_level);
 	}
 	kt_maps_buf_free(&s->maps);
 	printf("%s: bytes=%llu ", rc || s->failed ? "incomplete" : "stopped",
@@ -213,6 +214,11 @@ int kt_finish(struct kt_session *s, const struct kt_options *o) {
 		print_accounting(&st, s->cfg.cfg_flags, 1, rc || s->failed);
 	if (s->shard_mb)
 		printf(" shards=%u", s->shard_count + 1u);
+	if (o->gzip && !rc && !s->shard_mb) {
+		struct stat gst;
+		if (stat(o->out_path, &gst) == 0)
+			printf(" gzip=%llu", (unsigned long long)gst.st_size);
+	}
 	if (s->flags & KT_RESULT_DURATION)
 		printf(" stop=duration");
 	if (s->flags & KT_RESULT_SIGNAL)

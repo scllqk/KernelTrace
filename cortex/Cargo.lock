@@ -468,6 +468,7 @@ dependencies = [
  "capstone",
  "cesu8",
  "cpp_demangle",
+ "flate2",
  "fs2",
  "liblzma",
  "lz4_flex",

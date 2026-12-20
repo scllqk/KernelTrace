@@ -73,7 +73,7 @@ pub fn render_info<W: Write>(
 	show_syms: bool,
 ) -> io::Result<()> {
 	let h = &ktr.header;
-	writeln!(w, "file:         {}", ktr.path.display())?;
+	writeln!(w, "file:         {}", ktr.source_path.display())?;
 	writeln!(w, "version:      v{}", h.version)?;
 	writeln!(w, "size:         {} bytes ({:.2} MB)", ktr.file_bytes, ktr.file_bytes as f64 / (1024.0 * 1024.0))?;
 	writeln!(w, "target_pid:   {}", h.target_pid)?;

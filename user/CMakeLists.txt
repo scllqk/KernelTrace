@@ -47,7 +47,7 @@ target_include_directories(ktrace PRIVATE
 	"${CMAKE_CURRENT_SOURCE_DIR}/src"
 )
 
-target_link_libraries(ktrace PRIVATE kt_xz)
+target_link_libraries(ktrace PRIVATE kt_xz z)
 
 target_compile_options(ktrace PRIVATE
 	-Wall -Wextra -Werror -Oz -pthread

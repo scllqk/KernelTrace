@@ -70,7 +70,7 @@ pub(super) fn index(ctx: &Context, q: &Query) -> Result<Page> {
 	let input = ctx.reader()?;
 	let rebuilt = !ctx.is_ktr();
 	let ktr = input.ktr().ok_or_else(|| invalid("Input is already ATR v5"))?;
-	let origin = Context::open(ktr.path.clone(), Vec::new(), None, None, None)?;
+	let origin = Context::open(ktr.source_path.clone(), Vec::new(), None, None, None)?;
 	let input = ctx.index()?;
 	q.check()?;
 	if rebuilt {

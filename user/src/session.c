@@ -146,7 +146,7 @@ static int rotate_shard(struct kt_session *s, const struct kt_options *o) {
 	meta.produced_bytes = shard_bytes;
 	meta.stop_reason = KTRACE_STOP_SHARD;
 	rc = kt_output_finish(&s->output, &s->header, &meta, &s->maps, o->include_syms,
-		shard_bytes, &stats);
+		shard_bytes, &stats, o->gzip, o->gzip_level);
 	if (rc)
 		return rc;
 	s->shard_count++;

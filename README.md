@@ -113,6 +113,12 @@ KernelTrace 是一套面向 Android ARM64 的指令级跟踪与分析工具，�
 ./ktrace trace 18368 multientry --entry-sym workA --count 1500 \
   --shard-mb 1 --out mshard.ktr
 
+# gzip 压缩（可与分片同用；每个分片各自压缩）
+./ktrace trace 18368 multientry --entry-sym workA --count 1500 \
+  --gzip --gzip-level 6 --shard-mb 1 --out mshard.ktr.gz
+cortex info mshard.ktr.gz
+cortex decode mshard.ktr.gz --pc 0x191c-0x1928
+
 # Cortex decode 高级过滤与快照 ASCII
 cortex decode demo.ktr --pc 0x191c-0x1928
 cortex decode demo.ktr --reg x0 --equals 0xe07
@@ -121,6 +127,7 @@ cortex decode demo.ktr --mem write --min-depth 1 --max-depth 3
 
 - 多入口：`--entry-extra <hex_off>`（相对模块基址）、`--entry-extra-va <hex_va>`、`--entry-extra-sym <sym>`（按 `so_name` 解析）；最多同时 `1 + 额外` 个入口，当前设备 3 个 BRP 槽中保留 1 个用于追踪、最多 2 个入口；仅 PID 模式，不能与 `--once/--no-follow/--module/--uid/--pkg` 同用；多入口模式会禁用原子指令外跳快捷路径。入口清空后由下一次单步或调度在其他 CPU 重新装载；互斥状态由硬件 BRP 槽位检测，多线程可同时追踪不同入口。
 - 分片：`--shard-mb <1..1024>`；记录按整条记录/落盘块边界滚动，第一片沿用 `--out` 路径，后续为 `<基名>.p0002.<扩展名>`；每片均有完整 header/trailer，非末片停止原因为 `shard`（Cortex `info` 显示 `stop: shard`，完整性为 `Complete`）。`stopped` 末尾追加 `shards=<片数>`；`--buf-mb` 越小分片越贴近阈值。
+- 压缩：`--gzip`（别名 `--compress`）在落盘完成后用 zlib 以流式 256KB 缓冲压缩为 gzip 文件，`--gzip-level <1..9>` 默认 6；与 `--shard-mb` 同用时每个分片各自压缩（如 `mshard.ktr.gz`、`mshard.ktr.p0002.gz`）。单文件时摘要追加 `gzip=<压缩后字节>`；步数/速率仍按未压缩 `.ktr` 语义。Cortex CLI/API/GUI 用 gzip magic 透明识别 `.gz`，自动解压到临时 `.ktr` 后分析（原路径保留显示；`.atr` 缓存会去掉 `.gz` 再换 `.atr` 后缀）。
 - 内存 ELF/JIT：PID 模式 `--entry-va` 在 `so_name` 不是映射文件时会按入口所在 VMA 自动建范围（匿名可执行/JIT 代码可直接追踪）；`--mem-elf <hex_va>` 指定内存中 ELF header 的虚拟地址，配合 `--entry-sym <sym>` 从 `/proc/<pid>/mem` 解析符号（支持 mapped section symtab 或 PT_DYNAMIC + DT_HASH/DT_GNU_HASH，范围取 PT_LOAD 可执行段）。`--mem-elf` 仅 PID 模式，不能与 `--entry/--module/--once/--no-follow/--uid/--pkg/--entry-extra*` 同用；`--mem-elf` 输出的 `module_base` 为该 ELF header 地址，快照/解码可用。
 - Cortex 上游：`breakpoint`/`condition`/`shard` 停止原因在 `cortex info` / 完整性判定中视为完整采集；`cortex decode` 新增过滤 `--pc <start[-end]>`（绝对 PC 或模块内偏移均可匹配）、`--reg <x0..x30|sp|lr|fp|nzcv> --equals <num>`、`--mem read|write|snapshot`、`--min-depth/--max-depth <N>`；快照/内存值以 little-endian 打印可打印 ASCII 预览（CLI 文本与 GUI StepAccesses 同步），GUI MetaModal 识别新停止原因。
 - ABI 升至 `2.9`，新增 `alt_entry_count/alt_entry_pc[]` 与 `KTRACE_STOP_SHARD`。改 Cortex 后需同时重建 CLI 与 GUI：`npm --prefix cortex/gui run release`（构建 workspace，包含 `cortex` CLI 与 `cortex-gui`）。

@@ -9,6 +9,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <zlib.h>
 
 static void discard(struct kt_output *out, int fd) {
 	close(fd);
@@ -56,9 +57,99 @@ void kt_output_abort(struct kt_output *out) {
 	discard(out, out->writer.fd);
 }
 
+static int compress_output(const char *raw_path, const char *dst_path, uint32_t level) {
+	size_t size = strlen(dst_path) + sizeof(".gzpartial.XXXXXX");
+	char *tmp = malloc(size);
+	char mode[16];
+	unsigned char *buf = NULL;
+	int src = -1;
+	int fd = -1;
+	gzFile gz = NULL;
+	int rc = 0;
+
+	if (!tmp)
+		return -ENOMEM;
+	snprintf(tmp, size, "%s.gzpartial.XXXXXX", dst_path);
+	fd = mkstemp(tmp);
+	if (fd < 0) {
+		rc = -errno;
+		goto out;
+	}
+	snprintf(mode, sizeof(mode), "wb%u", level);
+	gz = gzdopen(fd, mode);
+	if (!gz) {
+		rc = -ENOMEM;
+		close(fd);
+		fd = -1;
+		goto out;
+	}
+	fd = -1;
+	gzbuffer(gz, 1u << 20);
+	buf = malloc(1u << 18);
+	if (!buf) {
+		rc = -ENOMEM;
+		goto out;
+	}
+	src = open(raw_path, O_RDONLY);
+	if (src < 0) {
+		rc = -errno;
+		goto out;
+	}
+	for (;;) {
+		ssize_t n = read(src, buf, 1u << 18);
+
+		if (n < 0) {
+			if (errno == EINTR)
+				continue;
+			rc = -errno;
+			break;
+		}
+		if (!n)
+			break;
+		if (gzwrite(gz, buf, (unsigned int)n) != (int)n) {
+			rc = -EIO;
+			break;
+		}
+	}
+	if (src >= 0) {
+		close(src);
+		src = -1;
+	}
+	if (!rc && gzclose(gz) != Z_OK)
+		rc = -EIO;
+	else if (gz) {
+		gz = NULL;
+	}
+	if (!rc) {
+		int gfd = open(tmp, O_RDONLY);
+		if (gfd >= 0) {
+			if (fsync(gfd) != 0)
+				rc = -errno;
+			close(gfd);
+		}
+	}
+	if (!rc && rename(tmp, dst_path) != 0)
+		rc = -errno;
+	if (!rc && unlink(raw_path) != 0)
+		rc = -errno;
+out:
+	if (gz) {
+		int gerr = Z_OK;
+		(void)gzerror(gz, &gerr);
+		gzclose(gz);
+	}
+	if (src >= 0)
+		close(src);
+	if (rc && tmp)
+		unlink(tmp);
+	free(buf);
+	free(tmp);
+	return rc;
+}
+
 int kt_output_finish(struct kt_output *out, struct kt_trace_file_header *header,
 	struct kt_trailer_meta *meta, const struct kt_maps_buf *maps, int include_syms,
-	uint64_t received, struct kt_trailer_stats *stats) {
+	uint64_t received, struct kt_trailer_stats *stats, int gzip, uint32_t gzip_level) {
 	struct kt_async_writer *w = &out->writer;
 	char sym_dir[KT_KSYM_MAX_PATH] = {0};
 	struct stat st;
@@ -94,8 +185,12 @@ int kt_output_finish(struct kt_output *out, struct kt_trace_file_header *header,
 		rc = -errno;
 	if (close(w->fd) != 0 && !rc)
 		rc = -errno;
-	if (!rc && !(meta->result_flags & KT_RESULT_PARTIAL) && rename(out->temporary, out->path) != 0)
-		rc = -errno;
+	if (!rc && !(meta->result_flags & KT_RESULT_PARTIAL)) {
+		if (gzip)
+			rc = compress_output(out->temporary, out->path, gzip_level);
+		else if (rename(out->temporary, out->path) != 0)
+			rc = -errno;
+	}
 	if (rc)
 		fprintf(stderr, "output failed: %s\n", strerror(-rc));
 	if (rc || (meta->result_flags & KT_RESULT_PARTIAL)) {

@@ -47,6 +47,8 @@ void kt_print_usage(const char *prog) {
 		"  --cond-max <N>                           max condition hits/dumps (0 unlimited)\n"
 		"  --cond-stop                              stop when the condition matches (no --dump needed)\n"
 		"  --shard-mb <1..1024>                    roll output into new .ktr files after N MB\n"
+		"  --gzip | --compress                      gzip-compress each output file\n"
+		"  --gzip-level <1..9>                      gzip compression level (default 6)\n"
 		"  --entry-extra <hex_off>                  extra entry point (up to 2 entries total, PID mode)\n"
 		"  --entry-extra-va <hex_va>                extra absolute entry VMA\n"
 		"  --entry-extra-sym <sym>                  extra entry symbol in so_name\n"
@@ -659,6 +661,7 @@ int kt_parse_options(int argc, char **argv, struct kt_options *o) {
 		.loop_limit = 500000,
 		.out_path = "trace.ktr",
 		.shard_mb = 0,
+		.gzip_level = 6,
 		.include_syms = 1,
 		.watch_dump_bytes = 64,
 		.launch_retries = 1,
@@ -712,6 +715,8 @@ int kt_parse_options(int argc, char **argv, struct kt_options *o) {
 			o->auto_launch = 1;
 		else if (!strcmp(arg, "--cond-stop"))
 			o->flags |= KTRACE_CFG_COND_STOP;
+		else if (!strcmp(arg, "--gzip") || !strcmp(arg, "--compress"))
+			o->gzip = 1;
 		else if (i >= argc || !argv[i][0] || !strncmp(argv[i], "--", 2))
 			return invalid(arg);
 		else if (!strcmp(arg, "--out"))
@@ -818,6 +823,10 @@ int kt_parse_options(int argc, char **argv, struct kt_options *o) {
 				if (value < 1 || value > 1024)
 					return invalid(arg);
 				o->shard_mb = (uint32_t)value;
+			} else if (!strcmp(arg, "--gzip-level")) {
+				if (value < 1 || value > 9)
+					return invalid(arg);
+				o->gzip_level = (uint32_t)value;
 			} else if (!strcmp(arg, "--loop-limit")) {
 				o->loop_limit = (uint32_t)value;
 			} else if (!strcmp(arg, "--count")) {
@@ -885,6 +894,8 @@ int kt_parse_options(int argc, char **argv, struct kt_options *o) {
 				return invalid("--bp");
 		}
 	}
+	if (o->gzip_level != 6 && !o->gzip)
+		return invalid("--gzip-level");
 	if (o->has_mem_elf) {
 		if (!o->pid || !o->entry_sym || o->has_entry ||
 		    (o->flags & (KTRACE_CFG_DEFERRED_MMAP | KTRACE_CFG_MODULE_MODE |

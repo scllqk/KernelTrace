@@ -1,5 +1,8 @@
 use std::fs::File;
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::sync::Arc;
+
+use flate2::read::MultiGzDecoder;
 use std::path::{Path, PathBuf};
 
 use crate::error::{CortexError, Result};
@@ -19,8 +22,58 @@ use crate::model::{ResolvedAddr, SymbolLibInfo, TraceSessionInfo, VaRange};
 const STREAM_BUF_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
+pub struct KtrMaterialized {
+	pub path: PathBuf,
+	pub file_bytes: u64,
+	pub origin: Option<Vec<u8>>,
+	pub guard: Option<Arc<tempfile::NamedTempFile>>,
+}
+
+fn origin_for(path: &Path) -> Option<Vec<u8>> {
+	let meta = std::fs::metadata(path).ok()?;
+	let canonical = path.canonicalize().ok()?;
+	let modified = meta.modified().ok()?;
+	bincode::serialize(&(canonical, meta.len(), modified, meta.created().ok())).ok()
+}
+
+fn gzip_magic(path: &Path) -> Result<bool> {
+	let mut file = File::open(path)?;
+	let mut magic = [0u8; 2];
+	let n = file.read(&mut magic)?;
+	Ok(n == 2 && magic == [0x1f, 0x8b])
+}
+
+pub fn materialize_ktr(path: &Path) -> Result<KtrMaterialized> {
+	if !gzip_magic(path)? {
+		let meta = std::fs::metadata(path)?;
+		return Ok(KtrMaterialized {
+			path: path.to_path_buf(),
+			file_bytes: meta.len(),
+			origin: origin_for(path),
+			guard: None,
+		});
+	}
+	let mut input = File::open(path)?;
+	let mut temp = tempfile::Builder::new().prefix("cortex-ktr-").suffix(".ktr").tempfile()?;
+	{
+		let mut decoder = MultiGzDecoder::new(BufReader::with_capacity(1 << 20, &mut input));
+		std::io::copy(&mut decoder, temp.as_file_mut())?;
+		temp.as_file_mut().flush()?;
+	}
+	let file_bytes = temp.as_file().metadata()?.len();
+	let temp_path = temp.path().to_path_buf();
+	Ok(KtrMaterialized {
+		path: temp_path,
+		file_bytes,
+		origin: origin_for(path),
+		guard: Some(Arc::new(temp)),
+	})
+}
+
+#[derive(Debug, Clone)]
 pub struct KtrFile {
 	pub path: PathBuf,
+	pub source_path: PathBuf,
 	pub file_bytes: u64,
 	pub records_start: u64,
 	pub records_end: u64,
@@ -30,17 +83,16 @@ pub struct KtrFile {
 	pub main_so: Option<MainSoSymbols>,
 	pub(crate) supplements: SymbolStore,
 	pub(crate) origin: Option<Vec<u8>>,
+	pub(crate) _materialized: Option<Arc<tempfile::NamedTempFile>>,
 }
 
 impl KtrFile {
 	pub fn open<P: AsRef<Path>>(path: P) -> Result<Self> {
-		let path_buf = path.as_ref().to_path_buf();
-		let mut file = File::open(&path_buf)?;
-		let meta = file.metadata()?;
-		let file_bytes = meta.len();
-		let origin = path_buf.canonicalize().ok().zip(meta.modified().ok()).and_then(|(path, modified)| {
-			bincode::serialize(&(path, file_bytes, modified, meta.created().ok())).ok()
-		});
+		let source_path = path.as_ref().to_path_buf();
+		let materialized = materialize_ktr(&source_path)?;
+		let file_bytes = materialized.file_bytes;
+		let mut file = File::open(&materialized.path)?;
+		let origin = materialized.origin;
 		if file_bytes < KTRACE_HEADER_SIZE as u64 {
 			return Err(CortexError::InvalidFormat(
 				"file smaller than ktr header".into(),
@@ -72,7 +124,8 @@ impl KtrFile {
 			return Err(CortexError::InvalidFormat("Truncated KTR or invalid v2 footer".into()));
 		}
 		Ok(Self {
-			path: path_buf,
+			path: materialized.path,
+			source_path,
 			file_bytes,
 			records_start: KTRACE_HEADER_SIZE as u64,
 			records_end,
@@ -82,7 +135,16 @@ impl KtrFile {
 			main_so: None,
 			supplements: SymbolStore::default(),
 			origin,
+			_materialized: materialized.guard,
 		})
+	}
+
+	pub fn open_with_source<P: AsRef<Path>, Q: AsRef<Path>>(read_path: P, source_path: Q) -> Result<Self> {
+		let source = source_path.as_ref().to_path_buf();
+		let mut ktr = Self::open(read_path)?;
+		ktr.source_path = source.clone();
+		ktr.origin = origin_for(&source);
+		Ok(ktr)
 	}
 
 	pub fn attach_so(&mut self, path: &Path) -> Result<()> {
@@ -115,7 +177,7 @@ impl KtrFile {
 			.or_else(|| self.trailer.capture.subset.as_ref().map(|s| s.steps))
 			.unwrap_or(0);
 		TraceSessionInfo {
-			path: self.path.to_string_lossy().into_owned(),
+			path: self.source_path.to_string_lossy().into_owned(),
 			version: self.header.version,
 			target_pid: self.header.target_pid,
 			module_name: self.header.module_name.clone(),

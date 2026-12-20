@@ -77,6 +77,8 @@ struct kt_options {
 	uint32_t flags;
 	uint32_t buf_mb;
 	uint32_t shard_mb;
+	uint32_t gzip_level;
+	int gzip;
 	uint32_t loop_limit;
 	uint32_t max_calls;
 	uint32_t snap_cap;

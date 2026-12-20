@@ -17,6 +17,6 @@ int kt_output_open(struct kt_output *out, const char *path,
 void kt_output_abort(struct kt_output *out);
 int kt_output_finish(struct kt_output *out, struct kt_trace_file_header *header,
 	struct kt_trailer_meta *meta, const struct kt_maps_buf *maps, int include_syms,
-	uint64_t received, struct kt_trailer_stats *stats);
+	uint64_t received, struct kt_trailer_stats *stats, int gzip, uint32_t gzip_level);
 
 #endif

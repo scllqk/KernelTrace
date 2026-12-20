@@ -11,6 +11,7 @@ use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::Read;
+use std::sync::Arc;
 use std::time::SystemTime;
 
 pub(super) fn digest(value: &[u8]) -> String {
@@ -42,6 +43,8 @@ impl Stamp {
 
 pub(super) struct Context {
 	pub path: PathBuf,
+	pub read_path: PathBuf,
+	_materialized: Option<Arc<tempfile::NamedTempFile>>,
 	pub other: Option<Box<Context>>,
 	pub so: Vec<PathBuf>,
 	pub symbol_source: Option<PathBuf>,
@@ -101,6 +104,8 @@ impl<T> Selection<T> {
 
 impl Context {
 	pub fn open(path: PathBuf, so: Vec<PathBuf>, other: Option<PathBuf>, symbol_source: Option<PathBuf>, symbol_map: Option<PathBuf>) -> Result<Self> {
+		let materialized = cortex_core::format::reader::materialize_ktr(&path)?;
+		let read_path = materialized.path;
 		let mut magic = [0; 8];
 		let stamps = std::iter::once(&path)
 			.chain(&so)
@@ -111,10 +116,12 @@ impl Context {
 		let identity = digest(format!("{:?}", stamps[0]).as_bytes());
 		let signature = digest(format!("cortex-v1-2/{stamps:?}").as_bytes());
 		let count = stamps[0].bytes.min(8) as usize;
-		File::open(&path)?.read_exact(&mut magic[..count])?;
+		File::open(&read_path)?.read_exact(&mut magic[..count])?;
 		let other = other.map(|p| Self::open(p, Vec::new(), None, None, None).map(Box::new)).transpose()?;
 		Ok(Self {
 			path,
+			read_path,
+			_materialized: materialized.guard,
 			other,
 			symbol_source,
 			symbol_map,
@@ -297,13 +304,13 @@ impl Context {
 				if self.symbol_source.is_some() {
 					return Err(invalid("--symbol-source requires an ATR v5 input"));
 				}
-				let mut file = KtrFile::open(&self.path)?;
+				let mut file = KtrFile::open_with_source(&self.read_path, &self.path)?;
 				if let Some(i) = self.main_image(&file.header.module_name) {
 					file.main_so = Some(self.images()?[i].clone());
 				}
 				TraceIndex::new(file)
 			} else {
-				let mut index = TraceIndex::open_atr(&self.path).map_err(|e| {
+				let mut index = TraceIndex::open_atr(&self.read_path).map_err(|e| {
 					let msg = e.to_string();
 					if msg.contains("Legacy ATR") {
 						let code = if msg.contains("does not match") { "SOURCE_MISMATCH" } else { "SOURCE_REQUIRED" };
@@ -322,7 +329,7 @@ impl Context {
 						.map_err(|e| error("SOURCE_MISMATCH", e).details(json!({"path":source})))?;
 				}
 				if let Some(ktr) = index.ktr() {
-					let _ = self.origin.set(Stamp::read(&ktr.path)?);
+					let _ = self.origin.set(Stamp::read(&ktr.source_path)?);
 				}
 				index
 			};
