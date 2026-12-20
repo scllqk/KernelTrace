@@ -233,6 +233,32 @@ static void consume(struct kt_session *s, const struct kt_options *o) {
 				fflush(stdout);
 			}
 		}
+		if (written && !filled && !stopped && s->shard_mb &&
+		    s->received - s->shard_start >= (uint64_t)s->shard_mb * 1024u * 1024u) {
+			uint8_t *tmp = malloc(written);
+
+			if (!tmp) {
+				fprintf(stderr, "shard buffer allocation failed\n");
+				s->failed = 1;
+				break;
+			}
+			memcpy(tmp, buf, written);
+			kt_writer_recycle(writer, idx);
+			if (rotate_shard(s, o)) {
+				free(tmp);
+				s->failed = 1;
+				break;
+			}
+			buf = kt_writer_acquire(writer, &idx);
+			if (!buf) {
+				free(tmp);
+				s->failed = 1;
+				break;
+			}
+			memcpy(buf, tmp, written);
+			free(tmp);
+			filled = 0;
+		}
 		s->dropped += dropped;
 		s->received += written;
 		filled += written;
@@ -262,13 +288,6 @@ static void consume(struct kt_session *s, const struct kt_options *o) {
 		if (filled >= KT_CHUNK_BYTES - 1024u * 1024u || (filled && idle == 25)) {
 			kt_writer_commit(writer, idx, filled);
 			filled = 0;
-			if (!stopped && s->shard_mb &&
-			    s->received - s->shard_start >= (uint64_t)s->shard_mb * 1024u * 1024u) {
-				if (rotate_shard(s, o)) {
-					s->failed = 1;
-					break;
-				}
-			}
 			buf = kt_writer_acquire(writer, &idx);
 			if (!buf)
 				break;

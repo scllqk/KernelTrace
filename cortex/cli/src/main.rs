@@ -102,7 +102,7 @@ fn run(cmd: Command, prog: &str) -> Result<(), String> {
 			let count = output(&input, out.as_deref(), |mut writer| {
 				let mut count = 0u64;
 				stream_decode(&ktr, &opts, |step| {
-					if let Some((lo, hi)) = pc && (step.pc < lo || step.pc > hi) {
+					if let Some((lo, hi)) = pc && !(lo..=hi).contains(&step.pc) && !(lo..=hi).contains(&step.offset) {
 						return Ok(true);
 					}
 					if let Some((r, value)) = reg && step.regs.get(r).copied() != Some(value) {
