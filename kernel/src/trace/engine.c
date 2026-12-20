@@ -631,6 +631,7 @@ int engine_single_step(struct pt_regs *regs) {
 	if (st == KT_THR_WATCH) {
 		kapi_disable_single_step(task);
 		regs->pstate &= ~DBG_SPSR_SS;
+		arm_watchpoints_current(cfg);
 		return 1;
 	}
 
@@ -914,8 +915,10 @@ int engine_watchpoint(struct pt_regs *regs, uint64_t addr) {
 	cfg = session_config();
 	if (!cfg || !cfg->watch_count)
 		return 0;
-	if (!session_running() || session_draining())
+	if (!session_running() || session_draining()) {
+		hwbp_clear_watch_all_current();
 		return 1;
+	}
 
 	count = cfg->watch_count;
 	if (count > KTRACE_MAX_WATCH_RULES)
@@ -955,6 +958,9 @@ int engine_watchpoint(struct pt_regs *regs, uint64_t addr) {
 	snap_emit_dump_rules(&slot->snap, cfg, slot->tid, slot->invocation_id,
 		slot->step_count, regs);
 	__atomic_add_fetch(&g_watch_hits, 1, __ATOMIC_RELAXED);
+	hwbp_clear_watch_all_current();
+	kapi_enable_single_step(task);
+	regs->pstate |= DBG_SPSR_SS;
 	return 1;
 }
 
