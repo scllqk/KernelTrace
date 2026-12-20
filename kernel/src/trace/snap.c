@@ -60,6 +60,44 @@ static uint32_t read_user_page_safe(uint64_t va, uint8_t *dst, uint32_t max_len)
 	return max_len;
 }
 
+static uint64_t apply_ptr_add(uint64_t base, uint32_t flags, uint32_t reserved) {
+	if (!(flags & KTRACE_SNAP_PTR_ADD))
+		return base;
+	return base + (uint64_t)(int64_t)(int32_t)reserved;
+}
+
+static uint32_t cstring_capture_len(uint64_t va, uint32_t cap) {
+	uint8_t buf[KT_SNAP_MAX_BYTES];
+	uint32_t total = 0;
+
+	if (!is_user_ptr(va) || !cap)
+		return 0;
+	while (total < cap) {
+		uint32_t want = cap - total;
+		uint32_t got;
+		uint32_t i;
+
+		if (want > sizeof(buf))
+			want = sizeof(buf);
+		got = read_user_page_safe(va + total, buf, want);
+		if (!got) {
+			if (total)
+				ring_account_snap_read_error();
+			return total;
+		}
+		for (i = 0; i < got; i++) {
+			if (!buf[i])
+				return total + i + 1u;
+		}
+		total += got;
+		if (got < want) {
+			ring_account_snap_read_error();
+			return total;
+		}
+	}
+	return total;
+}
+
 static int cache_is_hit(const struct kt_snap_state *state, uint64_t va,
 	uint32_t len, uint32_t hash) {
 	uint32_t i;
@@ -497,8 +535,10 @@ static void match_ext_rules_enter(struct kt_snap_state *state, uint32_t tid,
 
 		cap = effective_bulk_cap(cfg, r->max_bytes);
 		if ((r->when & KTRACE_SNAP_ENTER) && !(r->flags & KTRACE_SNAP_PTR_RET)) {
-			uint64_t va = regs->regs[r->ptr_reg & 7u];
-			uint64_t len = eval_enter_len(r, regs);
+			uint64_t va = apply_ptr_add(regs->regs[r->ptr_reg & 7u],
+				r->flags, r->reserved);
+			uint64_t len = (r->flags & KTRACE_SNAP_LEN_STR) ?
+				cstring_capture_len(va, cap) : eval_enter_len(r, regs);
 			capture_bulk(tid, invocation_id, va, len, cap,
 				(r->flags & KTRACE_SNAP_HEAD_TAIL) != 0);
 		}
@@ -514,6 +554,7 @@ static void match_ext_rules_enter(struct kt_snap_state *state, uint32_t tid,
 				regs->regs[r->mul_reg & 7u] : 0;
 			p->max_bytes = cap;
 			p->flags = r->flags;
+			p->ptr_add = (int32_t)r->reserved;
 		}
 	}
 }
@@ -776,8 +817,11 @@ void snap_ext_exit(struct kt_snap_state *state, uint32_t tid,
 	state->pending_rule_count = 0;
 	for (i = 0; i < rule_count && i < KT_SNAP_ACTIVE_RULES; i++) {
 		const struct kt_snap_pending_rule *p = &state->pending_rules[i];
-		uint64_t va = (p->flags & KTRACE_SNAP_PTR_RET) ? regs->regs[0] : p->ptr_va;
-		uint64_t len = eval_exit_len(p, regs);
+		uint64_t base_va = (p->flags & KTRACE_SNAP_PTR_RET) ?
+			regs->regs[0] : p->ptr_va;
+		uint64_t va = apply_ptr_add(base_va, p->flags, (uint32_t)p->ptr_add);
+		uint64_t len = (p->flags & KTRACE_SNAP_LEN_STR) ?
+			cstring_capture_len(va, p->max_bytes) : eval_exit_len(p, regs);
 		if (is_user_ptr(va) && len)
 			capture_bulk(tid, invocation_id, va, len, p->max_bytes,
 				(p->flags & KTRACE_SNAP_HEAD_TAIL) != 0);

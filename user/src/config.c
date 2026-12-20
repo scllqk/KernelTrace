@@ -36,14 +36,48 @@ static int add_range(struct ktrace_config_req *cfg, uint64_t start, uint64_t end
 	return 0;
 }
 
+static const char *entry_symbol_name(const char *spec, const char *so_name) {
+	const char *bang;
+	char lib[256];
+	size_t n;
+
+	if (!spec || !spec[0])
+		return NULL;
+	bang = strchr(spec, '!');
+	if (!bang)
+		return spec;
+	if (bang == spec || !bang[1])
+		return NULL;
+	n = (size_t)(bang - spec);
+	if (n >= sizeof(lib))
+		return NULL;
+	memcpy(lib, spec, n);
+	lib[n] = '\0';
+	if (strcmp(kt_path_basename(lib), kt_path_basename(so_name)) != 0)
+		return NULL;
+	return bang + 1;
+}
+
 int kt_prepare(struct kt_session *session, const struct kt_options *o) {
 	struct ktrace_config_req *cfg = &session->cfg;
 	struct kt_trace_file_header *fhdr = &session->header;
 	struct kt_elf_info elf_info = {0};
 	const char *name = kt_path_basename(o->so_name);
+	const char *sym_name = NULL;
+	const char *so_path = o->so_path;
+	char auto_so_path[512];
+	uint64_t sym_va = 0;
 	uint32_t target_uid = o->uid;
 	int has_elf = 0;
 	int rc;
+
+	if (o->entry_sym) {
+		sym_name = entry_symbol_name(o->entry_sym, o->so_name);
+		if (!sym_name) {
+			fprintf(stderr, "invalid entry symbol: %s\n", o->entry_sym);
+			return 1;
+		}
+	}
 
 	cfg->cfg_flags = o->flags;
 	cfg->max_steps = o->max_steps;
@@ -65,20 +99,46 @@ int kt_prepare(struct kt_session *session, const struct kt_options *o) {
 				return 1;
 			}
 		}
-		if (o->so_path) {
-			rc = kt_resolve_file_so(o->so_path, o->so_name, page_size, &elf_info);
+		if (so_path) {
+			if (sym_name)
+				rc = kt_resolve_file_so_symbol(so_path, o->so_name, page_size,
+					sym_name, &elf_info, &sym_va);
+			else
+				rc = kt_resolve_file_so(so_path, o->so_name, page_size, &elf_info);
 			if (rc != 0) {
-				fprintf(stderr, "resolve_file_so(%s) failed: %d\n", o->so_path, rc);
+				fprintf(stderr, "resolve_file_so(%s) failed: %d\n", so_path, rc);
 				return 1;
 			}
 			has_elf = 1;
 		} else if (o->pkg) {
-			rc = kt_resolve_pkg_so(o->pkg, o->so_name, page_size, &elf_info);
+			if (sym_name)
+				rc = kt_resolve_pkg_so_symbol(o->pkg, o->so_name, page_size,
+					sym_name, &elf_info, &sym_va);
+			else
+				rc = kt_resolve_pkg_so(o->pkg, o->so_name, page_size, &elf_info);
 			if (rc != 0) {
 				fprintf(stderr, "resolve_pkg_so(%s, %s) failed: %d\n", o->pkg, o->so_name, rc);
 				return 1;
 			}
 			has_elf = 1;
+		} else if (kt_find_so_path(o->so_name, auto_so_path, sizeof(auto_so_path)) == 0) {
+			so_path = auto_so_path;
+			if (sym_name)
+				rc = kt_resolve_file_so_symbol(so_path, o->so_name, page_size,
+					sym_name, &elf_info, &sym_va);
+			else
+				rc = kt_resolve_file_so(so_path, o->so_name, page_size, &elf_info);
+			if (rc != 0) {
+				fprintf(stderr, "resolve_file_so(%s) failed: %d\n", so_path, rc);
+				return 1;
+			}
+			has_elf = 1;
+		} else if (sym_name) {
+			fprintf(stderr, "resolve entry symbol requires --so-path or --pkg\n");
+			return 1;
+		} else {
+			fprintf(stderr, "warning: no ELF file found for %s; use --so-path for accurate deferred base\n",
+				o->so_name);
 		}
 
 		cfg->target_uid = target_uid;
@@ -95,7 +155,9 @@ int kt_prepare(struct kt_session *session, const struct kt_options *o) {
 			snprintf(cfg->match_name, sizeof(cfg->match_name), "%s", name);
 		}
 
-		if (o->has_entry)
+		if (sym_name && has_elf)
+			cfg->deferred_entry_off = sym_va;
+		else if (o->has_entry)
 			cfg->deferred_entry_off = o->entry;
 	} else {
 		struct kt_module_maps maps;
@@ -106,7 +168,15 @@ int kt_prepare(struct kt_session *session, const struct kt_options *o) {
 		}
 
 		cfg->target_pid = o->pid;
-		if (o->absolute)
+		if (o->entry_sym) {
+			if (!sym_name || kt_resolve_pid_so_symbol(o->pid, o->so_name, sym_name, &sym_va) != 0) {
+				fprintf(stderr, "resolve entry symbol %s in %s failed\n", o->entry_sym, o->so_name);
+				return 1;
+			}
+			if (sym_va > UINT64_MAX - maps.base_addr)
+				goto invalid_range;
+			cfg->entry_pc = maps.base_addr + sym_va;
+		} else if (o->absolute)
 			cfg->entry_pc = o->entry;
 		else if (o->has_entry) {
 			if (o->entry > UINT64_MAX - maps.base_addr)

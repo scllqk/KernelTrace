@@ -2,6 +2,7 @@
 #define KTRACE_OPTIONS_H
 
 #include <abi.h>
+#include <stdint.h>
 
 #define KT_MAX_CUSTOM_SNAPS 16u
 #define KT_SNAP_CAP_MIN 64u
@@ -16,12 +17,14 @@ struct kt_snap_spec {
 	uint8_t len_reg;
 	uint8_t mul_reg;
 	uint32_t flags;
+	int32_t ptr_add;
 };
 
 struct kt_options {
 	const char *pkg;
 	const char *so_name;
 	const char *so_path;
+	const char *entry_sym;
 	const char *out_path;
 	int32_t pid;
 	uint32_t uid;

@@ -67,6 +67,7 @@ struct kt_snap_pending_rule {
 	uint64_t mul_val;
 	uint32_t max_bytes;
 	uint32_t flags;
+	int32_t ptr_add;
 };
 
 struct kt_snap_state {

@@ -186,7 +186,7 @@ static void add_rule_unique(struct ktrace_config_req *cfg,
 		const struct ktrace_snap_rule *cur = &cfg->snap_rules[i];
 		if (cur->target_va == rule->target_va && cur->when == rule->when &&
 		    cur->ptr_reg == rule->ptr_reg && cur->len_reg == rule->len_reg &&
-		    cur->flags == rule->flags)
+		    cur->flags == rule->flags && cur->reserved == rule->reserved)
 			return;
 	}
 	cfg->snap_rules[cfg->snap_rule_count++] = *rule;
@@ -237,6 +237,7 @@ int kt_snaprules_populate(struct ktrace_config_req *cfg,
 		r.len_reg = s->len_reg;
 		r.mul_reg = s->mul_reg;
 		r.flags = s->flags;
+		r.reserved = (uint32_t)s->ptr_add;
 		add_rule_unique(cfg, &r);
 	}
 

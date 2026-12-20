@@ -9,7 +9,7 @@
 
 #define KTRACE_MAGIC 0x4B545243u
 #define KTRACE_ABI_MAJOR 2u
-#define KTRACE_ABI_MINOR 5u
+#define KTRACE_ABI_MINOR 6u
 #define KTRACE_ABI_REQUEST_MINOR 3u
 #define KTRACE_ABI_SNAP_STATS_MINOR 4u
 #define KTRACE_ABI_VEC_STATS_MINOR 5u
@@ -132,6 +132,8 @@ enum ktrace_snap_rule_flags {
 	KTRACE_SNAP_PTR_RET = 1u << 4,
 	KTRACE_SNAP_HEAD_TAIL = 1u << 5,
 	KTRACE_SNAP_NONZERO_FD = 1u << 6,
+	KTRACE_SNAP_PTR_ADD = 1u << 7,
+	KTRACE_SNAP_LEN_STR = 1u << 8,
 };
 
 struct ktrace_snap_rule {
@@ -142,6 +144,7 @@ struct ktrace_snap_rule {
 	uint8_t len_reg;
 	uint8_t mul_reg;
 	uint32_t flags;
+	/* Signed pointer offset when KTRACE_SNAP_PTR_ADD is set. */
 	uint32_t reserved;
 };
 

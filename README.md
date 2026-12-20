@@ -26,7 +26,17 @@ KernelTrace 是一套面向 Android ARM64 的指令级跟踪与分析工具，�
 ```sh
 ./ktrace trace 1234 libdemo.so --entry 0x1200 --once --out demo.ktr
 ./ktrace trace --pkg com.example.demo libdemo.so --entry 0x2400 --once --launch --out startup.ktr
+
+# 0.1.4: 直接按 ELF/APK 符号表定位函数入口
+./ktrace trace 1234 libdemo.so --entry-sym JNI_OnLoad --once --out demo.ktr
+./ktrace trace --pkg com.example.demo libdemo.so --entry-sym JNI_OnLoad --once --launch --out startup.ktr
+
+# 0.1.4: 快照指针支持偏移，长度支持 C 字符串自动扫描
+./ktrace trace 1234 libdemo.so --entry-sym hot --once \
+  --snap-fn 'libc.so!memcpy:exit:x0-0x10:str:64' --out snap.ktr
 ```
+
+`--entry-sym <sym>` 也可写成 `--entry-sym <lib.so!sym>`；`--uid` 延迟挂载会自动在 `/data/local/tmp`、系统/APEX 常见库目录中查找同名 ELF（仍可显式 `--so-path`）。`--module` 需要配合 `--entry` 或 `--entry-sym`。快照 `ptr` 支持 `x0`–`x7`、`ret`（仅 exit）以及 `+/-偏移`；`len` 支持寄存器、`ret`、`ret*reg`、`*reg`、`*64reg`、`reg*reg` 和 `str`（读到 NUL 或 max）。
 
 ## Cortex CLI · 离线分析
 

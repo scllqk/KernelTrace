@@ -5,6 +5,8 @@
 #include <stdio.h>
 #include <string.h>
 
+#define KT_CLI_VERSION "0.1.4"
+
 static int cmd_sym_init(void) {
 	char sym_dir[KT_KSYM_MAX_PATH];
 	int rc;
@@ -26,6 +28,17 @@ int main(int argc, char **argv) {
 	if (argc < 2 || (argc != 2 && strcmp(argv[1], "trace"))) {
 		kt_print_usage(argv[0]);
 		return 1;
+	}
+
+	if (argc == 2 && (!strcmp(argv[1], "version") || !strcmp(argv[1], "--version") ||
+	    !strcmp(argv[1], "-v"))) {
+		printf("ktrace %s (kernel module 0.1.4)\n", KT_CLI_VERSION);
+		return 0;
+	}
+	if (argc == 2 && (!strcmp(argv[1], "help") || !strcmp(argv[1], "--help") ||
+	    !strcmp(argv[1], "-h"))) {
+		kt_print_usage(argv[0]);
+		return 0;
 	}
 
 	if (strcmp(argv[1], "ping") == 0) {

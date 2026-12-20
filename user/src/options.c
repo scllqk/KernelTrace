@@ -17,23 +17,27 @@ void kt_print_usage(const char *prog) {
 		"  %s drain-stop\n"
 		"  %s unload-prep\n"
 		"  %s sym-init\n"
-		"  %s trace <pid> <so_name> [--entry <hex_off>] [--entry-va <hex_va>]\n"
+		"  %s trace <pid> <so_name> [--entry <hex_off>|--entry-sym <sym>|--entry-va <hex_va>]\n"
 		"        [--no-follow] [--module] [--range <start_hex>-<end_hex>] [--once|--count <N>]\n"
 		"        [--no-snap] [--snap-raw] [--snap-cap <bytes>]\n"
-		"        [--snap-fn <lib!sym:enter|exit|both:ptr:len[:max]>]\n"
+		"        [--snap-fn <lib!sym:when:<ptr[+/-off]>:<len|ret|*reg|str>[:max]>]\n"
 		"        [--no-syms] [--no-lossless] [--pin-big] [--buf-mb <MB>]\n"
 		"        [--max-steps <N>] [--loop-limit <N>] [--duration <sec>] [--out <file.ktr>]\n"
-		"  %s trace --pkg <package> <so_name> [--entry <hex_off>] [--no-follow] [--module]\n"
+		"  %s trace --pkg <package> <so_name> [--entry <hex_off>|--entry-sym <sym>] [--no-follow] [--module]\n"
 		"        [--launch] [--once|--count <N>] [--no-snap] [--snap-raw] [--snap-cap <bytes>]\n"
 		"        [--snap-fn <spec>] [--no-syms] [--no-lossless] [--pin-big]\n"
 		"        [--so-path <path>] [--buf-mb <MB>] [--max-steps <N>]\n"
 		"        [--loop-limit <N>] [--duration <sec>] [--out <file.ktr>]\n"
-		"  %s trace --uid <uid> <so_name> [--so-path <path>] [--entry <hex_off>]\n"
+		"  %s trace --uid <uid> <so_name> [--so-path <path>] [--entry <hex_off>|--entry-sym <sym>]\n"
 		"        [--no-follow] [--module] [--once|--count <N>] [--no-snap] [--snap-raw]\n"
 		"        [--snap-cap <bytes>] [--snap-fn <spec>] [--no-syms] [--no-lossless]\n"
 		"        [--pin-big] [--buf-mb <MB>] [--max-steps <N>] [--loop-limit <N>]\n"
 		"        [--duration <sec>] [--out <file.ktr>]\n",
 		prog, prog, prog, prog, prog, prog, prog, prog, prog);
+	fprintf(stderr,
+		"Notes: --entry-sym resolves a function symbol from the traced ELF/APK (e.g. JNI_OnLoad or hot);\n"
+		"       --snap-fn ptr/length support x0[-+off], ret[-+off], reg, *reg, *64reg, reg*reg, ret*reg, str;\n"
+		"       --module requires --entry or --entry-sym; --uid auto-locates common ELF paths when possible.\n");
 }
 
 static int number(const char *s, int base, uint64_t limit, uint64_t *out, char **end) {
@@ -64,11 +68,57 @@ static int parse_reg_arg(const char *s, uint8_t *out) {
 	return 1;
 }
 
+static int parse_offset_arg(const char *s, int32_t *out) {
+	char *end = NULL;
+	long long v;
+
+	if (!s || (*s != '+' && *s != '-') || !s[1])
+		return 0;
+	errno = 0;
+	v = strtoll(s, &end, 0);
+	if (errno || !end || end == s || *end || v > INT32_MAX || v < INT32_MIN)
+		return 0;
+	*out = (int32_t)v;
+	return 1;
+}
+
+static int parse_ptr_expr(const char *s, uint8_t *reg, int32_t *add,
+	uint32_t *flags, int allow_ret) {
+	const char *rest;
+
+	if (!s || !s[0])
+		return 0;
+	if (!strcmp(s, "ret") || !strncmp(s, "ret+", 4) || !strncmp(s, "ret-", 4)) {
+		if (!allow_ret)
+			return 0;
+		*flags |= KTRACE_SNAP_PTR_RET;
+		rest = s + 3;
+	} else if ((s[0] == 'x' || s[0] == 'X') && s[1] >= '0' && s[1] <= '7' &&
+	    (!s[2] || s[2] == '+' || s[2] == '-')) {
+		*reg = (uint8_t)(s[1] - '0');
+		rest = s + 2;
+	} else {
+		return 0;
+	}
+	if (*rest) {
+		int32_t off = 0;
+		if (!parse_offset_arg(rest, &off))
+			return 0;
+		*add = off;
+		*flags |= KTRACE_SNAP_PTR_ADD;
+	}
+	return 1;
+}
+
 static int parse_snap_len(const char *s, struct kt_snap_spec *spec) {
 	const char *star;
 
 	if (!s || !s[0])
 		return 0;
+	if (!strcmp(s, "str") || !strcmp(s, "cstr")) {
+		spec->flags |= KTRACE_SNAP_LEN_STR;
+		return 1;
+	}
 	if (!strcmp(s, "ret")) {
 		spec->flags |= KTRACE_SNAP_LEN_RET;
 		return 1;
@@ -155,13 +205,9 @@ static int parse_snap_spec(const char *arg, struct kt_snap_spec *spec) {
 		return 0;
 
 	spec->flags = KTRACE_SNAP_HEAD_TAIL;
-	if (!strcmp(c2 + 1, "ret")) {
-		spec->flags |= KTRACE_SNAP_PTR_RET;
-		if (spec->when == KTRACE_SNAP_ENTER)
-			return 0;
-	} else if (!parse_reg_arg(c2 + 1, &spec->ptr_reg)) {
+	if (!parse_ptr_expr(c2 + 1, &spec->ptr_reg, &spec->ptr_add,
+	    &spec->flags, (spec->when & KTRACE_SNAP_EXIT) != 0))
 		return 0;
-	}
 
 	if (!parse_snap_len(c3 + 1, spec))
 		return 0;
@@ -246,7 +292,12 @@ int kt_parse_options(int argc, char **argv, struct kt_options *o) {
 			o->snap_spec_count++;
 		} else if (!strcmp(arg, "--so-path"))
 			o->so_path = argv[i++];
-		else if (!strcmp(arg, "--entry") || !strcmp(arg, "--entry-va")) {
+		else if (!strcmp(arg, "--entry-sym")) {
+			const char *sym = argv[i++];
+			if (o->entry_sym || !sym[0] || !strncmp(sym, "--", 2) || strlen(sym) > 250u)
+				return invalid(arg);
+			o->entry_sym = sym;
+		} else if (!strcmp(arg, "--entry") || !strcmp(arg, "--entry-va")) {
 			if (o->has_entry || !number(argv[i++], 16, UINT64_MAX, &o->entry, NULL))
 				return invalid(arg);
 			o->absolute = !strcmp(arg, "--entry-va");
@@ -294,12 +345,19 @@ int kt_parse_options(int argc, char **argv, struct kt_options *o) {
 		return invalid("--range");
 	if (o->absolute && (!o->pid || !o->entry))
 		return invalid("--entry-va");
+	if (o->entry_sym && o->has_entry)
+		return invalid("--entry-sym");
+	if ((o->flags & KTRACE_CFG_MODULE_MODE) && !o->has_entry && !o->entry_sym) {
+		fprintf(stderr, "--module requires --entry or --entry-sym\n");
+		return 1;
+	}
 	if (!o->pid && o->has_entry && !o->entry)
 		return invalid("--entry");
-	if ((o->flags & KTRACE_CFG_NO_FOLLOW) && (!o->has_entry || (o->flags & KTRACE_CFG_MODULE_MODE)))
+	if ((o->flags & KTRACE_CFG_NO_FOLLOW) &&
+	    (!(o->has_entry || o->entry_sym) || (o->flags & KTRACE_CFG_MODULE_MODE)))
 		return invalid("--no-follow");
-	if (o->max_calls && ((o->flags & KTRACE_CFG_ONCE) || !o->has_entry ||
-	    (o->flags & KTRACE_CFG_MODULE_MODE)))
+	if (o->max_calls && ((o->flags & KTRACE_CFG_ONCE) ||
+	    !(o->has_entry || o->entry_sym) || (o->flags & KTRACE_CFG_MODULE_MODE)))
 		return invalid("--count");
 	if ((o->flags & KTRACE_CFG_NO_SNAP) &&
 	    ((o->flags & KTRACE_CFG_SNAP_RAW) || o->snap_cap || o->snap_spec_count))

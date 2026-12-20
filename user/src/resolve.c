@@ -168,6 +168,105 @@ static int find_zip_stored_entry(FILE *fp, const char *entry_name,
 	return rc;
 }
 
+static int lookup_symbol_in_fp(FILE *fp, uint64_t base_off, const char *sym_name,
+	uint64_t *out_va) {
+	Elf64_Ehdr eh;
+	Elf64_Shdr *secs = NULL;
+	uint64_t fallback = 0;
+	int have_fallback = 0;
+	int rc = -ENOENT;
+
+	if (!fp || !sym_name || !sym_name[0] || !out_va)
+		return -EINVAL;
+	if (read_at(fp, base_off, &eh, sizeof(eh)) != 0)
+		return -EIO;
+	if (memcmp(eh.e_ident, ELFMAG, SELFMAG) != 0 ||
+	    eh.e_ident[EI_CLASS] != ELFCLASS64 || eh.e_ident[EI_DATA] != ELFDATA2LSB ||
+	    eh.e_machine != EM_AARCH64 || eh.e_shentsize < sizeof(Elf64_Shdr) ||
+	    !eh.e_shoff || !eh.e_shnum || eh.e_shnum > 4096u)
+		return -EINVAL;
+	secs = (Elf64_Shdr *)calloc(eh.e_shnum, sizeof(*secs));
+	if (!secs)
+		return -ENOMEM;
+	for (uint16_t i = 0; i < eh.e_shnum; i++) {
+		if (read_at(fp, base_off + eh.e_shoff + (uint64_t)i * eh.e_shentsize,
+		    &secs[i], sizeof(Elf64_Shdr)) != 0) {
+			rc = -EIO;
+			goto out;
+		}
+	}
+
+	for (uint16_t i = 0; i < eh.e_shnum; i++) {
+		const Elf64_Shdr *sh = &secs[i];
+		const Elf64_Shdr *str;
+		uint8_t *syms = NULL;
+		uint8_t *strs = NULL;
+		if (sh->sh_type != SHT_DYNSYM && sh->sh_type != SHT_SYMTAB)
+			continue;
+		if (sh->sh_entsize != sizeof(Elf64_Sym) || sh->sh_link >= eh.e_shnum ||
+		    !sh->sh_size || sh->sh_size > 64u * 1024u * 1024u)
+			continue;
+		str = &secs[sh->sh_link];
+		if (str->sh_type != SHT_STRTAB || !str->sh_size ||
+		    str->sh_size > 32u * 1024u * 1024u)
+			continue;
+		syms = (uint8_t *)malloc((size_t)sh->sh_size);
+		strs = (uint8_t *)malloc((size_t)str->sh_size);
+		if (!syms || !strs) {
+			free(syms);
+			free(strs);
+			rc = -ENOMEM;
+			goto out;
+		}
+		if (read_at(fp, base_off + sh->sh_offset, syms, (size_t)sh->sh_size) != 0 ||
+		    read_at(fp, base_off + str->sh_offset, strs, (size_t)str->sh_size) != 0) {
+			free(syms);
+			free(strs);
+			rc = -EIO;
+			goto out;
+		}
+		for (size_t off = 0; off + sizeof(Elf64_Sym) <= (size_t)sh->sh_size;
+		    off += sh->sh_entsize) {
+			Elf64_Sym sym;
+			uint8_t type;
+			if (off + sizeof(sym) > (size_t)sh->sh_size)
+				break;
+			memcpy(&sym, syms + off, sizeof(sym));
+			if (sym.st_shndx == SHN_UNDEF || sym.st_name >= str->sh_size)
+				continue;
+			if (!memchr(strs + sym.st_name, 0, (size_t)str->sh_size - sym.st_name))
+				continue;
+			if (strcmp((const char *)strs + sym.st_name, sym_name) != 0)
+				continue;
+			type = ELF64_ST_TYPE(sym.st_info);
+			if (type != STT_FUNC && type != STT_GNU_IFUNC && type != STT_NOTYPE)
+				continue;
+			if (!sym.st_value)
+				continue;
+			if (type == STT_FUNC || type == STT_GNU_IFUNC) {
+				*out_va = sym.st_value;
+				free(syms);
+				free(strs);
+				rc = 0;
+				goto out;
+			}
+			if (!have_fallback) {
+				fallback = sym.st_value;
+				have_fallback = 1;
+			}
+		}
+		free(syms);
+		free(strs);
+	}
+	if (have_fallback) {
+		*out_va = fallback;
+		rc = 0;
+	}
+out:
+	free(secs);
+	return rc;
+}
+
 static int parse_elf_loads(FILE *fp, uint64_t base_off, uint64_t page_size,
 	struct kt_elf_info *out) {
 	Elf64_Ehdr eh;
@@ -210,8 +309,9 @@ static int parse_elf_loads(FILE *fp, uint64_t base_off, uint64_t page_size,
 	return found ? 0 : -ENOENT;
 }
 
-int kt_resolve_file_so(const char *path, const char *so_name,
-	uint64_t page_size, struct kt_elf_info *out) {
+static int resolve_file_so_ex(const char *path, const char *so_name,
+	uint64_t page_size, const char *sym_name, struct kt_elf_info *out,
+	uint64_t *sym_va_out) {
 	FILE *fp;
 	uint8_t magic[4];
 	uint64_t data_off = 0;
@@ -254,6 +354,13 @@ int kt_resolve_file_so(const char *path, const char *so_name,
 	}
 
 	rc = parse_elf_loads(fp, data_off, page_size, out);
+	if (rc == 0 && sym_name) {
+		if (!sym_va_out) {
+			fclose(fp);
+			return -EINVAL;
+		}
+		rc = lookup_symbol_in_fp(fp, data_off, sym_name, sym_va_out);
+	}
 	fclose(fp);
 	if (rc != 0)
 		return rc;
@@ -262,14 +369,29 @@ int kt_resolve_file_so(const char *path, const char *so_name,
 	return 0;
 }
 
-int kt_resolve_pkg_so(const char *pkg, const char *so_name,
+int kt_resolve_file_so(const char *path, const char *so_name,
 	uint64_t page_size, struct kt_elf_info *out) {
+	return resolve_file_so_ex(path, so_name, page_size, NULL, out, NULL);
+}
+
+int kt_resolve_file_so_symbol(const char *path, const char *so_name,
+	uint64_t page_size, const char *sym_name, struct kt_elf_info *out,
+	uint64_t *sym_va_out) {
+	if (!sym_name || !sym_name[0] || !sym_va_out)
+		return -EINVAL;
+	return resolve_file_so_ex(path, so_name, page_size, sym_name, out, sym_va_out);
+}
+
+static int resolve_pkg_so_ex(const char *pkg, const char *so_name,
+	uint64_t page_size, const char *sym_name, struct kt_elf_info *out,
+	uint64_t *sym_va_out) {
 	char cmd[320];
 	char line[640];
 	char apks[16][512];
 	uint32_t apk_count = 0;
 	FILE *fp;
 	const char *base_so;
+	int last_rc = -ENOENT;
 
 	if (!kt_valid_pkg_name(pkg) || !so_name || !so_name[0] || !out)
 		return -EINVAL;
@@ -301,20 +423,116 @@ int kt_resolve_pkg_so(const char *pkg, const char *so_name,
 		*slash = '\0';
 		char cand[640];
 		snprintf(cand, sizeof(cand), "%s/lib/arm64/%s", dir, base_so);
-		if (access(cand, R_OK) == 0 &&
-		    kt_resolve_file_so(cand, base_so, page_size, out) == 0)
-			return 0;
+		if (access(cand, R_OK) == 0) {
+			last_rc = resolve_file_so_ex(cand, base_so, page_size, sym_name, out, sym_va_out);
+			if (last_rc == 0)
+				return 0;
+		}
 		snprintf(cand, sizeof(cand), "%s/lib/arm64-v8a/%s", dir, base_so);
-		if (access(cand, R_OK) == 0 &&
-		    kt_resolve_file_so(cand, base_so, page_size, out) == 0)
-			return 0;
+		if (access(cand, R_OK) == 0) {
+			last_rc = resolve_file_so_ex(cand, base_so, page_size, sym_name, out, sym_va_out);
+			if (last_rc == 0)
+				return 0;
+		}
 	}
 
 	for (uint32_t i = 0; i < apk_count; i++) {
-		if (kt_resolve_file_so(apks[i], base_so, page_size, out) == 0)
+		last_rc = resolve_file_so_ex(apks[i], base_so, page_size, sym_name, out, sym_va_out);
+		if (last_rc == 0)
+			return 0;
+	}
+	return last_rc == -EIO || last_rc == -EINVAL ? last_rc : -ENOENT;
+}
+
+int kt_resolve_pkg_so(const char *pkg, const char *so_name,
+	uint64_t page_size, struct kt_elf_info *out) {
+	return resolve_pkg_so_ex(pkg, so_name, page_size, NULL, out, NULL);
+}
+
+int kt_resolve_pkg_so_symbol(const char *pkg, const char *so_name,
+	uint64_t page_size, const char *sym_name, struct kt_elf_info *out,
+	uint64_t *sym_va_out) {
+	if (!sym_name || !sym_name[0] || !sym_va_out)
+		return -EINVAL;
+	return resolve_pkg_so_ex(pkg, so_name, page_size, sym_name, out, sym_va_out);
+}
+
+int kt_find_so_path(const char *so_name, char *out, size_t out_size) {
+	static const char *const dirs[] = {
+		"/data/local/tmp",
+		"/system/lib64",
+		"/system_ext/lib64",
+		"/vendor/lib64",
+		"/product/lib64",
+		"/apex/com.android.runtime/lib64/bionic",
+		"/apex/com.android.art/lib64",
+		"/apex/com.android.conscrypt/lib64",
+		"/apex/com.android.i18n/lib64",
+	};
+	const char *base;
+	size_t i;
+
+	if (!so_name || !so_name[0] || !out || out_size < 2u)
+		return -EINVAL;
+	base = kt_path_basename(so_name);
+	if (!base[0])
+		return -EINVAL;
+	if (strchr(so_name, '/')) {
+		if (strlen(so_name) >= out_size)
+			return -ENAMETOOLONG;
+		if (access(so_name, R_OK) == 0) {
+			snprintf(out, out_size, "%s", so_name);
+			return 0;
+		}
+	}
+	for (i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++) {
+		if (snprintf(out, out_size, "%s/%s", dirs[i], base) >= (int)out_size)
+			continue;
+		if (access(out, R_OK) == 0)
 			return 0;
 	}
 	return -ENOENT;
+}
+
+int kt_resolve_pid_so_symbol(int32_t pid, const char *so_name,
+	const char *sym_name, uint64_t *sym_va_out) {
+	char maps_path[64];
+	char line[1024];
+	char so_path[512] = {0};
+	FILE *fp;
+	int rc = -ENOENT;
+
+	if (pid <= 0 || !so_name || !so_name[0] || !sym_name || !sym_name[0] || !sym_va_out)
+		return -EINVAL;
+	snprintf(maps_path, sizeof(maps_path), "/proc/%d/maps", pid);
+	fp = fopen(maps_path, "r");
+	if (!fp)
+		return -errno;
+	while (fgets(line, sizeof(line), fp)) {
+		char *slash = strchr(line, '/');
+		const char *base;
+		if (!slash || strstr(slash, " (deleted)"))
+			continue;
+		size_t n = strlen(slash);
+		while (n > 0 && (slash[n - 1] == '\n' || slash[n - 1] == '\r' || slash[n - 1] == ' '))
+			slash[--n] = '\0';
+		base = kt_path_basename(slash);
+		if (strcmp(base, kt_path_basename(so_name)) != 0)
+			continue;
+		if (strlen(slash) >= sizeof(so_path))
+			continue;
+		snprintf(so_path, sizeof(so_path), "%s", slash);
+		break;
+	}
+	fclose(fp);
+	if (!so_path[0])
+		return -ENOENT;
+	fp = fopen(so_path, "rb");
+	if (!fp)
+		return -errno;
+	rc = lookup_symbol_in_fp(fp, 0, sym_name, sym_va_out);
+	fclose(fp);
+	return rc;
 }
 
 int kt_force_stop_pkg(const char *pkg) {
