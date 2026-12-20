@@ -83,6 +83,33 @@ int kt_prepare(struct kt_session *session, const struct kt_options *o) {
 	cfg->max_steps = o->max_steps;
 	cfg->loop_limit = o->loop_limit;
 	cfg->max_calls = o->max_calls;
+	cfg->module_base = 0;
+	cfg->watch_count = o->watch_count;
+	cfg->watch_dump_bytes = o->watch_count ? o->watch_dump_bytes : 0;
+	cfg->cond_count = o->cond_count;
+	cfg->cond_max_hits = o->cond_max_hits;
+	cfg->bp_count = o->bp_count;
+	cfg->dump_count = 0;
+	cfg->ptr_chain_count = 0;
+	for (uint32_t i = 0; i < o->watch_count && i < KTRACE_MAX_WATCH_RULES; i++) {
+		cfg->watch_rules[i].va = o->watch_specs[i].va;
+		cfg->watch_rules[i].len = o->watch_specs[i].len;
+		cfg->watch_rules[i].type = o->watch_specs[i].type;
+	}
+	for (uint32_t i = 0; i < o->bp_count && i < KTRACE_MAX_BREAKPOINTS; i++) {
+		cfg->bp_rules[i].va = o->bp_specs[i].value;
+		cfg->bp_rules[i].flags = o->bp_specs[i].flags;
+		cfg->bp_rules[i].reserved = 0;
+	}
+	for (uint32_t i = 0; i < o->cond_count && i < KTRACE_MAX_COND_RULES; i++) {
+		cfg->cond_rules[i].value = o->cond_specs[i].value;
+		cfg->cond_rules[i].addr = o->cond_specs[i].addr;
+		cfg->cond_rules[i].kind = o->cond_specs[i].kind;
+		cfg->cond_rules[i].op = o->cond_specs[i].op;
+		cfg->cond_rules[i].reg = o->cond_specs[i].reg;
+		cfg->cond_rules[i].flags = o->cond_specs[i].flags;
+		cfg->cond_rules[i].reserved = 0;
+	}
 	fhdr->magic = KTRACE_FILE_MAGIC;
 	fhdr->version = KTRACE_FILE_VERSION;
 	if (strlen(name) >= sizeof(fhdr->module_name)) {
@@ -159,6 +186,10 @@ int kt_prepare(struct kt_session *session, const struct kt_options *o) {
 			cfg->deferred_entry_off = sym_va;
 		else if (o->has_entry)
 			cfg->deferred_entry_off = o->entry;
+	} else if (o->watch_count) {
+		cfg->target_pid = o->pid;
+		fhdr->target_pid = o->pid;
+		kt_capture_proc_maps(o->pid, &session->maps);
 	} else {
 		struct kt_module_maps maps;
 		rc = kt_resolve_module_maps(o->pid, o->so_name, &maps);
@@ -166,6 +197,7 @@ int kt_prepare(struct kt_session *session, const struct kt_options *o) {
 			fprintf(stderr, "resolve_module_maps(%d, %s) failed: %d\n", o->pid, o->so_name, rc);
 			return 1;
 		}
+		cfg->module_base = maps.base_addr;
 
 		cfg->target_pid = o->pid;
 		if (o->entry_sym) {
@@ -214,7 +246,10 @@ int kt_prepare(struct kt_session *session, const struct kt_options *o) {
 			fhdr->ranges[i] = cfg->ranges[i];
 		kt_capture_proc_maps(o->pid, &session->maps);
 	}
-	kt_snaprules_populate(cfg, o, session->maps.data);
+	if (kt_snaprules_populate(cfg, o, session->maps.data) != 0) {
+		fprintf(stderr, "snap rules or pointer chains exceed limits\n");
+		return 1;
+	}
 	return 0;
 
 invalid_range:

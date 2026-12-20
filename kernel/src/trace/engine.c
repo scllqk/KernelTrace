@@ -25,6 +25,9 @@ static uint64_t g_ext_skips;
 static uint32_t g_entry_claimed;
 static uint32_t g_completed_calls;
 static uint32_t g_invocation_seq;
+static uint64_t g_watch_hits;
+static uint64_t g_cond_hits;
+static uint64_t g_bp_hits;
 
 void engine_reset(void) {
 	memset(g_threads, 0, sizeof(g_threads));
@@ -36,6 +39,9 @@ void engine_reset(void) {
 	__atomic_store_n(&g_entry_claimed, 0, __ATOMIC_RELEASE);
 	__atomic_store_n(&g_completed_calls, 0, __ATOMIC_RELEASE);
 	__atomic_store_n(&g_invocation_seq, 0, __ATOMIC_RELEASE);
+	__atomic_store_n(&g_watch_hits, 0, __ATOMIC_RELEASE);
+	__atomic_store_n(&g_cond_hits, 0, __ATOMIC_RELEASE);
+	__atomic_store_n(&g_bp_hits, 0, __ATOMIC_RELEASE);
 }
 
 static int in_trace_ranges(const struct kt_trace_target *target, uint64_t pc) {
@@ -239,6 +245,67 @@ static void disarm_current_thread(struct task_struct *task, struct pt_regs *regs
 	release_thread_slot(slot);
 }
 
+static void arm_watchpoints_current(const struct ktrace_config_req *cfg) {
+	uint32_t i;
+	uint32_t count;
+
+	if (!cfg || !cfg->watch_count)
+		return;
+	hwbp_clear_watch_all_current();
+	count = cfg->watch_count;
+	if (count > KTRACE_MAX_WATCH_RULES)
+		count = KTRACE_MAX_WATCH_RULES;
+	for (i = 0; i < count; i++) {
+		const struct ktrace_watch_rule *r = &cfg->watch_rules[i];
+		if (hwbp_set_watch_current(i, r->va, r->len, r->type) != 0) {
+			hwbp_clear_watch_all_current();
+			return;
+		}
+	}
+}
+
+static int trigger_after_record(struct kt_thread_slot *slot, struct pt_regs *regs,
+	const struct kt_trace_target *target, const struct ktrace_config_req *cfg) {
+	uint32_t i;
+	uint32_t matched = 0;
+	int stop = 0;
+
+	if (cfg->cond_count &&
+	    snap_condition_check(&slot->snap, cfg, slot->tid, slot->invocation_id,
+		slot->step_count, regs))
+		__atomic_add_fetch(&g_cond_hits, 1, __ATOMIC_RELAXED);
+
+	if (!cfg->bp_count)
+		return 0;
+	for (i = 0; i < cfg->bp_count && i < KTRACE_MAX_BREAKPOINTS; i++) {
+		const struct ktrace_breakpoint *bp = &cfg->bp_rules[i];
+		uint64_t va;
+
+		if (bp->flags & KTRACE_BP_FLAG_ABS)
+			va = bp->va;
+		else {
+			if (bp->va > KT_U64_MAX - target->base)
+				continue;
+			va = target->base + bp->va;
+		}
+		if (va != regs->pc)
+			continue;
+		matched = 1;
+		if (bp->flags & KTRACE_BP_FLAG_DUMP)
+			snap_emit_dump_rules(&slot->snap, cfg, slot->tid,
+				slot->invocation_id, slot->step_count, regs);
+		if (bp->flags & KTRACE_BP_FLAG_STOP)
+			stop = 1;
+	}
+	if (matched)
+		__atomic_add_fetch(&g_bp_hits, 1, __ATOMIC_RELAXED);
+	if (stop) {
+		session_finish(KTRACE_STOP_BREAKPOINT);
+		return 1;
+	}
+	return 0;
+}
+
 static uint32_t count_active_threads(void) {
 	uint32_t i;
 	uint32_t active = 0;
@@ -437,6 +504,10 @@ static void resume_after_skip(struct task_struct *task, struct pt_regs *regs,
 	slot->step_count++;
 	if (rc >= 0) {
 		emit_skip_exit_snap(slot, regs, cfg, prev_state);
+		if (trigger_after_record(slot, regs, target, cfg)) {
+			disarm_current_thread(task, regs, slot);
+			return;
+		}
 		if (rc == KT_REC_HIGH_WATER)
 			queue_backpressure(slot, slot->history.last_cpu);
 		else
@@ -488,6 +559,10 @@ static void handle_bp_replay(struct task_struct *task, struct pt_regs *regs,
 			KT_REPLAY_ENTRY, KTRACE_REC_FULL_REGS, 0))
 			return;
 		__atomic_add_fetch(&g_total_steps, 1, __ATOMIC_RELAXED);
+		if (rc >= 0 && trigger_after_record(slot, regs, target, cfg)) {
+			disarm_current_thread(task, regs, slot);
+			return;
+		}
 		if (rc == KT_REC_HIGH_WATER)
 			queue_backpressure(slot, slot->history.last_cpu);
 		arm_after_record(task, regs, slot, cfg, insn, 1, rc >= 0);
@@ -503,6 +578,10 @@ static void handle_bp_replay(struct task_struct *task, struct pt_regs *regs,
 	__atomic_add_fetch(&g_total_steps, 1, __ATOMIC_RELAXED);
 	slot->last_pc = regs->pc;
 	slot->step_count++;
+	if (rc >= 0 && trigger_after_record(slot, regs, target, cfg)) {
+		disarm_current_thread(task, regs, slot);
+		return;
+	}
 	if (rc == KT_REC_HIGH_WATER)
 		queue_backpressure(slot, slot->history.last_cpu);
 	arm_after_record(task, regs, slot, cfg, insn, 1, rc >= 0);
@@ -549,6 +628,11 @@ int engine_single_step(struct pt_regs *regs) {
 
 	cfg = session_config();
 	st = __atomic_load_n(&slot->state, __ATOMIC_ACQUIRE);
+	if (st == KT_THR_WATCH) {
+		kapi_disable_single_step(task);
+		regs->pstate &= ~DBG_SPSR_SS;
+		return 1;
+	}
 
 	if (st == KT_THR_CALL_REARM) {
 		if (regs->pc == slot->return_va && regs->sp >= slot->return_sp) {
@@ -666,6 +750,10 @@ int engine_single_step(struct pt_regs *regs) {
 		}
 		slot->last_pc = regs->pc;
 		slot->step_count++;
+		if (rc >= 0 && trigger_after_record(slot, regs, target, cfg)) {
+			disarm_current_thread(task, regs, slot);
+			return 1;
+		}
 		if (rc == KT_REC_HIGH_WATER)
 			queue_backpressure(slot, slot->history.last_cpu);
 		arm_after_record(task, regs, slot, cfg, insn, 0, rc >= 0);
@@ -790,6 +878,10 @@ int engine_breakpoint(struct pt_regs *regs) {
 				KT_REPLAY_ENTRY, KTRACE_REC_FULL_REGS, 0))
 				return 1;
 			__atomic_add_fetch(&g_total_steps, 1, __ATOMIC_RELAXED);
+			if (rc >= 0 && trigger_after_record(slot, regs, target, cfg)) {
+				disarm_current_thread(task, regs, slot);
+				return 1;
+			}
 			if (rc == KT_REC_HIGH_WATER)
 				queue_backpressure(slot, slot->history.last_cpu);
 			arm_after_record(task, regs, slot, cfg, insn, 1, rc >= 0);
@@ -800,10 +892,77 @@ int engine_breakpoint(struct pt_regs *regs) {
 	return 0;
 }
 
+int engine_watchpoint(struct pt_regs *regs, uint64_t addr) {
+	struct task_struct *task;
+	struct kt_thread_slot *slot;
+	const struct kt_trace_target *target;
+	const struct ktrace_config_req *cfg;
+	uint32_t i;
+	uint32_t rule_idx = 0;
+	uint32_t count;
+	int found = 0;
+	int32_t tid;
+	uint32_t insn = 0;
+	int rc;
+
+	if (!regs || !user_mode(regs))
+		return 0;
+	task = current;
+	target = session_target(kapi_task_tgid(task));
+	if (!target)
+		return 0;
+	cfg = session_config();
+	if (!cfg || !cfg->watch_count)
+		return 0;
+	if (!session_running() || session_draining())
+		return 1;
+
+	count = cfg->watch_count;
+	if (count > KTRACE_MAX_WATCH_RULES)
+		count = KTRACE_MAX_WATCH_RULES;
+	for (i = 0; i < count; i++) {
+		uint64_t aligned = cfg->watch_rules[i].va & ~7ULL;
+		if (addr >= aligned && addr < aligned + 8ULL) {
+			rule_idx = i;
+			found = 1;
+			break;
+		}
+	}
+	if (!found && count)
+		rule_idx = 0;
+
+	tid = kapi_task_pid(task);
+	slot = find_thread_slot(tid);
+	if (!slot) {
+		slot = acquire_thread_slot(tid);
+		if (!slot)
+			return 1;
+		slot->invocation_id = __atomic_add_fetch(&g_invocation_seq, 1u, __ATOMIC_RELAXED);
+	}
+	__atomic_store_n(&slot->state, KT_THR_WATCH, __ATOMIC_RELEASE);
+
+	slot->last_pc = regs->pc;
+	kapi_read_user_u32_nofault(regs->pc, &insn);
+	rc = record_emit(&slot->history, slot->tid, slot->invocation_id,
+		slot->step_count, regs, insn, KTRACE_REC_FULL_REGS, 1);
+	if (rc >= 0)
+		__atomic_add_fetch(&g_total_steps, 1, __ATOMIC_RELAXED);
+	slot->step_count++;
+	if (cfg->watch_dump_bytes)
+		snap_emit_watch_dump(&slot->snap, cfg, slot->tid, slot->invocation_id,
+			slot->step_count, cfg->watch_rules[rule_idx].va,
+			cfg->watch_dump_bytes);
+	snap_emit_dump_rules(&slot->snap, cfg, slot->tid, slot->invocation_id,
+		slot->step_count, regs);
+	__atomic_add_fetch(&g_watch_hits, 1, __ATOMIC_RELAXED);
+	return 1;
+}
+
 void engine_on_schedule(void) {
 	struct task_struct *cur;
 	struct kt_thread_slot *slot;
 	const struct kt_trace_target *target;
+	const struct ktrace_config_req *cfg;
 	int32_t tid;
 	uint32_t st;
 
@@ -830,6 +989,10 @@ void engine_on_schedule(void) {
 
 	if (slot) {
 		st = __atomic_load_n(&slot->state, __ATOMIC_ACQUIRE);
+		if (st == KT_THR_WATCH) {
+			arm_watchpoints_current(session_config());
+			return;
+		}
 		if (st == KT_THR_BP_REPLAY && slot->replay_pc) {
 			hwbp_set_current(KT_HWBP_SLOT_MAIN, slot->replay_pc);
 		} else if ((st == KT_THR_SKIP_EXT || st == KT_THR_SKIP_SVC ||
@@ -846,13 +1009,43 @@ void engine_on_schedule(void) {
 	if (session_draining())
 		return;
 
+	cfg = session_config();
+	if (cfg->watch_count) {
+		arm_watchpoints_current(cfg);
+		return;
+	}
+
 	{
-		uint32_t limit = call_limit(session_config());
+		uint32_t limit = call_limit(cfg);
 		if (limit && __atomic_load_n(&g_entry_claimed, __ATOMIC_ACQUIRE) >= limit)
 			return;
 	}
 
 	engine_arm_current(target->entry_pc, tid);
+}
+
+static void arm_all_cb(void *info) {
+	struct task_struct *cur = current;
+	const struct kt_trace_target *target;
+	const struct ktrace_config_req *cfg;
+
+	(void)info;
+	if (!cur || !session_running() || session_draining())
+		return;
+	target = session_target(kapi_task_tgid(cur));
+	if (!target)
+		return;
+	cfg = session_config();
+	if (cfg->watch_count) {
+		arm_watchpoints_current(cfg);
+		return;
+	}
+	if (target->entry_pc)
+		hwbp_set_current(KT_HWBP_SLOT_MAIN, target->entry_pc);
+}
+
+void engine_arm_all(void) {
+	kapi_on_each_cpu(arm_all_cb, 0);
 }
 
 static void clear_entry_hwbp_cb(void *info) {
@@ -869,13 +1062,34 @@ static void clear_entry_hwbp_cb(void *info) {
 }
 
 void engine_begin_drain_stop(void) {
+	if (session_config()->watch_count) {
+		session_finish(KTRACE_STOP_RETURN);
+		return;
+	}
 	kapi_on_each_cpu(clear_entry_hwbp_cb, 0);
 	__atomic_thread_fence(__ATOMIC_SEQ_CST);
 	if (count_active_threads() == 0)
 		session_finish(KTRACE_STOP_RETURN);
 }
 
+void engine_release_watch_slots(void) {
+	uint32_t i;
+
+	for (i = 0; i < KTRACE_MAX_THREADS; i++) {
+		struct kt_thread_slot *slot = &g_threads[i];
+
+		if (__atomic_load_n(&slot->state, __ATOMIC_ACQUIRE) == KT_THR_WATCH)
+			release_thread_slot(slot);
+	}
+}
+
 void engine_arm_current(uint64_t entry_pc, int32_t tid) {
+	const struct ktrace_config_req *cfg = session_config();
+
+	if (cfg->watch_count) {
+		arm_watchpoints_current(cfg);
+		return;
+	}
 	if (entry_pc)
 		hwbp_set_current(KT_HWBP_SLOT_MAIN, entry_pc);
 	else if (acquire_thread_slot(tid))
@@ -916,4 +1130,7 @@ void engine_get_status(struct ktrace_status_rsp *out) {
 	out->loop_breaks = __atomic_load_n(&g_loop_breaks, __ATOMIC_RELAXED);
 	out->atomic_skips = __atomic_load_n(&g_atomic_skips, __ATOMIC_RELAXED);
 	out->ext_skips = __atomic_load_n(&g_ext_skips, __ATOMIC_RELAXED);
+	out->watch_hits = __atomic_load_n(&g_watch_hits, __ATOMIC_RELAXED);
+	out->cond_hits = __atomic_load_n(&g_cond_hits, __ATOMIC_RELAXED);
+	out->bp_hits = __atomic_load_n(&g_bp_hits, __ATOMIC_RELAXED);
 }

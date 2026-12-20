@@ -15,6 +15,7 @@ static uint64_t g_hook_state;
 static uint32_t g_hooks_installed;
 static int g_mmap_hooked;
 static int g_mmap_is_fp;
+static int g_watch_hooked;
 
 static int hook_gate_enter(void) {
 	uint64_t state = __atomic_fetch_add(&g_hook_state, 1u, __ATOMIC_ACQUIRE);
@@ -32,6 +33,10 @@ static void hook_gate_leave(void) {
 
 int hooks_support_mmap(void) {
 	return g_mmap_hooked;
+}
+
+int hooks_support_watch(void) {
+	return g_watch_hooked;
 }
 
 int hooks_try_pause(void) {
@@ -56,6 +61,16 @@ static void single_step_before(hook_fargs3_t *args, void *udata) {
 static void breakpoint_before(hook_fargs3_t *args, void *udata) {
 	(void)udata;
 	if (hook_gate_enter() && engine_breakpoint((struct pt_regs *)args->arg2)) {
+		args->skip_origin = 1;
+		args->ret = 0;
+	}
+	hook_gate_leave();
+}
+
+static void watchpoint_before(hook_fargs3_t *args, void *udata) {
+	(void)udata;
+	if (hook_gate_enter() &&
+	    engine_watchpoint((struct pt_regs *)args->arg2, args->arg0)) {
 		args->skip_origin = 1;
 		args->ret = 0;
 	}
@@ -102,6 +117,7 @@ int hooks_install(void) {
 	g_hooks_installed = 0;
 	g_mmap_hooked = 0;
 	g_mmap_is_fp = 0;
+	g_watch_hooked = 0;
 	__atomic_store_n(&g_hook_state, 0u, __ATOMIC_RELEASE);
 
 	if (!kapi || !kapi->ready)
@@ -123,6 +139,17 @@ int hooks_install(void) {
 		return (int)err;
 	}
 	g_hooks_installed |= 1u << 1;
+
+	if (kapi->syms.watchpoint_handler) {
+		err = hook_wrap(kapi->syms.watchpoint_handler, 3,
+			watchpoint_before, 0, 0);
+		if (!err) {
+			g_hooks_installed |= 1u << 4;
+			g_watch_hooked = 1;
+		} else {
+			logw("hook watchpoint_handler failed: %d\n", err);
+		}
+	}
 
 	err = hook_wrap(kapi->syms.switch_to, 2,
 		0, switch_to_after, 0);
@@ -179,6 +206,9 @@ void hooks_uninstall(void) {
 			hook_unwrap_remove(kapi->syms.schedule_tail, 0, schedule_tail_after, 0);
 		if ((g_hooks_installed & (1u << 2)) && kapi->syms.switch_to)
 			hook_unwrap_remove(kapi->syms.switch_to, 0, switch_to_after, 0);
+		if ((g_hooks_installed & (1u << 4)) && kapi->syms.watchpoint_handler)
+			hook_unwrap_remove(kapi->syms.watchpoint_handler,
+				watchpoint_before, 0, 0);
 		if ((g_hooks_installed & (1u << 1)) && kapi->syms.breakpoint_handler)
 			hook_unwrap_remove(kapi->syms.breakpoint_handler,
 				breakpoint_before, 0, 0);

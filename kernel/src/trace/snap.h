@@ -68,6 +68,8 @@ struct kt_snap_pending_rule {
 	uint32_t max_bytes;
 	uint32_t flags;
 	int32_t ptr_add;
+	uint8_t ptr_chain;
+	uint8_t pad[3];
 };
 
 struct kt_snap_state {
@@ -79,6 +81,7 @@ struct kt_snap_state {
 	uint64_t ext_args[KT_SNAP_EXT_ARGS];
 	uint32_t ext_hashes[KT_SNAP_EXT_ARGS];
 	uint32_t pending_rule_count;
+	uint32_t cond_hits;
 	struct kt_snap_pending_rule pending_rules[KT_SNAP_ACTIVE_RULES];
 	uint32_t cache_cursor;
 	struct kt_snap_cache_entry cache[KT_SNAP_CACHE_SLOTS];
@@ -99,5 +102,14 @@ void snap_ext_enter(struct kt_snap_state *state, uint32_t tid,
 void snap_ext_exit(struct kt_snap_state *state, uint32_t tid,
 	uint32_t invocation_id, uint64_t step_count, const struct pt_regs *regs,
 	const struct ktrace_config_req *cfg);
+void snap_emit_dump_rules(struct kt_snap_state *state,
+	const struct ktrace_config_req *cfg, uint32_t tid, uint32_t invocation_id,
+	uint64_t step_count, const struct pt_regs *regs);
+void snap_emit_watch_dump(struct kt_snap_state *state,
+	const struct ktrace_config_req *cfg, uint32_t tid, uint32_t invocation_id,
+	uint64_t step_count, uint64_t va, uint32_t len);
+int snap_condition_check(struct kt_snap_state *state,
+	const struct ktrace_config_req *cfg, uint32_t tid, uint32_t invocation_id,
+	uint64_t step_count, const struct pt_regs *regs);
 
 #endif

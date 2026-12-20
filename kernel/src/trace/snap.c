@@ -60,10 +60,45 @@ static uint32_t read_user_page_safe(uint64_t va, uint8_t *dst, uint32_t max_len)
 	return max_len;
 }
 
-static uint64_t apply_ptr_add(uint64_t base, uint32_t flags, uint32_t reserved) {
-	if (!(flags & KTRACE_SNAP_PTR_ADD))
-		return base;
-	return base + (uint64_t)(int64_t)(int32_t)reserved;
+static int resolve_ptr_expr(uint64_t base, uint32_t flags, int32_t add,
+	uint8_t chain_id, const struct ktrace_config_req *cfg, uint64_t *out) {
+	uint64_t va = base;
+
+	*out = 0;
+	if (flags & KTRACE_SNAP_PTR_ADD)
+		va = base + (uint64_t)(int64_t)add;
+	if (chain_id) {
+		const struct ktrace_ptr_chain *c;
+		uint32_t i;
+
+		if (!cfg || chain_id > cfg->ptr_chain_count ||
+		    chain_id > KTRACE_MAX_PTR_CHAINS)
+			return 0;
+		c = &cfg->ptr_chains[chain_id - 1u];
+		if (!c->depth || c->depth > KTRACE_PTR_MAX_DEPTH)
+			return 0;
+		for (i = 0; i < c->depth; i++) {
+			uint64_t v = 0;
+			if (c->widths & (uint8_t)(1u << i)) {
+				uint32_t v32 = 0;
+				if (!is_user_ptr(va) ||
+				    kapi_read_user_u32_nofault(va, &v32) != 0) {
+					ring_account_snap_read_error();
+					return 0;
+				}
+				v = v32;
+			} else {
+				if (!is_user_ptr(va) ||
+				    kapi_read_user_u64_nofault(va, &v) != 0) {
+					ring_account_snap_read_error();
+					return 0;
+				}
+			}
+			va = v + (uint64_t)(int64_t)c->add[i];
+		}
+	}
+	*out = va;
+	return 1;
 }
 
 static uint32_t cstring_capture_len(uint64_t va, uint32_t cap) {
@@ -481,6 +516,8 @@ static uint64_t eval_enter_len(const struct ktrace_snap_rule *rule,
 	const struct pt_regs *regs) {
 	uint64_t raw = regs->regs[rule->len_reg & 7u];
 
+	if (rule->flags & KTRACE_SNAP_LEN_IMM)
+		return rule->max_bytes;
 	if (rule->flags & (KTRACE_SNAP_LEN_DEREF32 | KTRACE_SNAP_LEN_DEREF64))
 		return read_len_deref(raw, rule->flags);
 	if (rule->flags & KTRACE_SNAP_LEN_MUL)
@@ -534,27 +571,33 @@ static void match_ext_rules_enter(struct kt_snap_state *state, uint32_t tid,
 			continue;
 
 		cap = effective_bulk_cap(cfg, r->max_bytes);
-		if ((r->when & KTRACE_SNAP_ENTER) && !(r->flags & KTRACE_SNAP_PTR_RET)) {
-			uint64_t va = apply_ptr_add(regs->regs[r->ptr_reg & 7u],
-				r->flags, r->reserved);
-			uint64_t len = (r->flags & KTRACE_SNAP_LEN_STR) ?
-				cstring_capture_len(va, cap) : eval_enter_len(r, regs);
-			capture_bulk(tid, invocation_id, va, len, cap,
-				(r->flags & KTRACE_SNAP_HEAD_TAIL) != 0);
-		}
-		if ((r->when & KTRACE_SNAP_EXIT) &&
-		    state->pending_rule_count < KT_SNAP_ACTIVE_RULES) {
-			struct kt_snap_pending_rule *p =
-				&state->pending_rules[state->pending_rule_count++];
-			p->ptr_va = (r->flags & KTRACE_SNAP_PTR_RET) ?
-				0 : regs->regs[r->ptr_reg & 7u];
-			p->len_val = (r->flags & KTRACE_SNAP_LEN_RET) ?
-				0 : regs->regs[r->len_reg & 7u];
-			p->mul_val = (r->flags & KTRACE_SNAP_LEN_MUL) ?
-				regs->regs[r->mul_reg & 7u] : 0;
-			p->max_bytes = cap;
-			p->flags = r->flags;
-			p->ptr_add = (int32_t)r->reserved;
+		{
+			uint64_t base = regs->regs[r->ptr_reg & 7u];
+			uint64_t va = 0;
+			uint32_t chain = (uint32_t)((r->ptr_reg >> 3) & 0x1fu);
+
+			if ((r->when & KTRACE_SNAP_ENTER) && !(r->flags & KTRACE_SNAP_PTR_RET) &&
+			    resolve_ptr_expr(base, r->flags, (int32_t)r->reserved, (uint8_t)chain,
+				cfg, &va)) {
+				uint64_t len = (r->flags & KTRACE_SNAP_LEN_STR) ?
+					cstring_capture_len(va, cap) : eval_enter_len(r, regs);
+				capture_bulk(tid, invocation_id, va, len, cap,
+					(r->flags & KTRACE_SNAP_HEAD_TAIL) != 0);
+			}
+			if ((r->when & KTRACE_SNAP_EXIT) &&
+			    state->pending_rule_count < KT_SNAP_ACTIVE_RULES) {
+				struct kt_snap_pending_rule *p =
+					&state->pending_rules[state->pending_rule_count++];
+				p->ptr_va = (r->flags & KTRACE_SNAP_PTR_RET) ? 0 : base;
+				p->len_val = (r->flags & KTRACE_SNAP_LEN_RET) ?
+					0 : regs->regs[r->len_reg & 7u];
+				p->mul_val = (r->flags & KTRACE_SNAP_LEN_MUL) ?
+					regs->regs[r->mul_reg & 7u] : 0;
+				p->max_bytes = cap;
+				p->flags = r->flags;
+				p->ptr_add = (int32_t)r->reserved;
+				p->ptr_chain = (uint8_t)chain;
+			}
 		}
 	}
 }
@@ -819,8 +862,12 @@ void snap_ext_exit(struct kt_snap_state *state, uint32_t tid,
 		const struct kt_snap_pending_rule *p = &state->pending_rules[i];
 		uint64_t base_va = (p->flags & KTRACE_SNAP_PTR_RET) ?
 			regs->regs[0] : p->ptr_va;
-		uint64_t va = apply_ptr_add(base_va, p->flags, (uint32_t)p->ptr_add);
-		uint64_t len = (p->flags & KTRACE_SNAP_LEN_STR) ?
+		uint64_t va = 0;
+		uint64_t len;
+
+		if (!resolve_ptr_expr(base_va, p->flags, p->ptr_add, p->ptr_chain, cfg, &va))
+			continue;
+		len = (p->flags & KTRACE_SNAP_LEN_STR) ?
 			cstring_capture_len(va, p->max_bytes) : eval_exit_len(p, regs);
 		if (is_user_ptr(va) && len)
 			capture_bulk(tid, invocation_id, va, len, p->max_bytes,
@@ -845,4 +892,164 @@ void snap_ext_exit(struct kt_snap_state *state, uint32_t tid,
 		if (hash_bytes(peek, avail) != state->ext_hashes[i])
 			probe_va_fast(state, tid, invocation_id, va, cfg->cfg_flags, 1, 0);
 	}
+}
+
+static uint64_t eval_dump_len(const struct ktrace_snap_rule *r,
+	const struct pt_regs *regs) {
+	uint64_t raw;
+
+	if (r->flags & KTRACE_SNAP_LEN_IMM)
+		return r->max_bytes;
+	if (r->flags & KTRACE_SNAP_LEN_RET) {
+		int64_t ret = (int64_t)regs->regs[0];
+		if (ret <= 0)
+			return 0;
+		raw = (uint64_t)ret;
+	} else {
+		raw = regs->regs[r->len_reg & 7u];
+	}
+	if (r->flags & (KTRACE_SNAP_LEN_DEREF32 | KTRACE_SNAP_LEN_DEREF64))
+		return read_len_deref(raw, r->flags);
+	if (r->flags & KTRACE_SNAP_LEN_MUL)
+		return mul_cap_u64(raw, regs->regs[r->mul_reg & 7u]);
+	return raw;
+}
+
+void snap_emit_dump_rules(struct kt_snap_state *state,
+	const struct ktrace_config_req *cfg, uint32_t tid, uint32_t invocation_id,
+	uint64_t step_count, const struct pt_regs *regs) {
+	uint32_t i;
+	uint32_t count;
+
+	if (!cfg || !regs || (cfg->cfg_flags & KTRACE_CFG_NO_SNAP))
+		return;
+	if (state)
+		state->cur_step = step_count;
+	count = cfg->dump_count;
+	if (count > KTRACE_MAX_DUMP_RULES)
+		count = KTRACE_MAX_DUMP_RULES;
+	for (i = 0; i < count; i++) {
+		const struct ktrace_snap_rule *r = &cfg->dump_rules[i];
+		uint32_t cap = effective_bulk_cap(cfg, r->max_bytes);
+		uint64_t base = (r->flags & KTRACE_SNAP_PTR_RET) ?
+			regs->regs[0] : regs->regs[r->ptr_reg & 7u];
+		uint32_t chain = (uint32_t)((r->ptr_reg >> 3) & 0x1fu);
+		uint64_t va = 0;
+		uint64_t len;
+
+		if (!resolve_ptr_expr(base, r->flags, (int32_t)r->reserved,
+		    (uint8_t)chain, cfg, &va))
+			continue;
+		if (r->flags & KTRACE_SNAP_LEN_STR)
+			len = cstring_capture_len(va, cap);
+		else
+			len = eval_dump_len(r, regs);
+		capture_bulk(tid, invocation_id, va, len, cap,
+			(r->flags & KTRACE_SNAP_HEAD_TAIL) != 0);
+	}
+}
+
+void snap_emit_watch_dump(struct kt_snap_state *state,
+	const struct ktrace_config_req *cfg, uint32_t tid, uint32_t invocation_id,
+	uint64_t step_count, uint64_t va, uint32_t len) {
+	uint32_t cap;
+	uint32_t want;
+
+	if (!cfg || !len || (cfg->cfg_flags & KTRACE_CFG_NO_SNAP))
+		return;
+	if (state)
+		state->cur_step = step_count;
+	cap = effective_bulk_cap(cfg, len);
+	want = len > cap ? cap : len;
+	capture_bulk(tid, invocation_id, va, want, cap, 0);
+}
+
+static uint64_t cond_reg_value(const struct pt_regs *regs, uint8_t reg) {
+	if (reg <= 30u)
+		return regs->regs[reg];
+	if (reg == 31u)
+		return regs->sp;
+	if (reg == 32u)
+		return regs->pstate;
+	return 0;
+}
+
+static int cond_compare(uint64_t a, uint64_t b, uint8_t op) {
+	switch (op) {
+	case KTRACE_COND_EQ:
+		return a == b;
+	case KTRACE_COND_NE:
+		return a != b;
+	case KTRACE_COND_LT:
+		return a < b;
+	case KTRACE_COND_LE:
+		return a <= b;
+	case KTRACE_COND_GT:
+		return a > b;
+	case KTRACE_COND_GE:
+		return a >= b;
+	default:
+		return 0;
+	}
+}
+
+static int cond_rule_match(const struct ktrace_cond_rule *r,
+	const struct pt_regs *regs) {
+	uint64_t a = 0;
+	uint64_t b = r->value;
+
+	if (r->kind == KTRACE_COND_REG) {
+		if (r->reg > 32u)
+			return 0;
+		a = cond_reg_value(regs, r->reg);
+	} else if (r->kind == KTRACE_COND_PC) {
+		a = regs->pc;
+	} else if (r->kind == KTRACE_COND_MEM32 || r->kind == KTRACE_COND_MEM64) {
+		uint64_t va;
+		if (r->flags & KTRACE_COND_FLAG_ADDR_REG) {
+			if (r->reg > 32u)
+				return 0;
+			va = cond_reg_value(regs, r->reg) + (uint64_t)(int64_t)r->addr;
+		} else {
+			va = r->addr;
+		}
+		if (r->kind == KTRACE_COND_MEM32) {
+			uint32_t v = 0;
+			if (kapi_read_user_u32_nofault(va, &v) != 0)
+				return 0;
+			a = v;
+		} else {
+			uint64_t v = 0;
+			if (kapi_read_user_u64_nofault(va, &v) != 0)
+				return 0;
+			a = v;
+		}
+	} else {
+		return 0;
+	}
+	return cond_compare(a, b, r->op);
+}
+
+int snap_condition_check(struct kt_snap_state *state,
+	const struct ktrace_config_req *cfg, uint32_t tid, uint32_t invocation_id,
+	uint64_t step_count, const struct pt_regs *regs) {
+	uint32_t i;
+	uint32_t count;
+
+	if (!state || !cfg || !regs || (cfg->cfg_flags & KTRACE_CFG_NO_SNAP))
+		return 0;
+	count = cfg->cond_count;
+	if (!count)
+		return 0;
+	if (count > KTRACE_MAX_COND_RULES)
+		count = KTRACE_MAX_COND_RULES;
+	if (cfg->cond_max_hits && state->cond_hits >= cfg->cond_max_hits)
+		return 0;
+	for (i = 0; i < count; i++) {
+		if (!cond_rule_match(&cfg->cond_rules[i], regs))
+			return 0;
+	}
+	state->cond_hits++;
+	snap_emit_dump_rules(state, cfg, tid, invocation_id, step_count, regs);
+	return 1;
 }

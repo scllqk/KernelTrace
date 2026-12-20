@@ -1,4 +1,5 @@
 #include "client.h"
+#include "resolve.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -13,6 +14,8 @@
 int kt_resolve_module_maps(int32_t pid, const char *so_name, struct kt_module_maps *out) {
 	char path[64];
 	char line[1024];
+	char apks[8][512];
+	uint32_t apk_count = 0;
 	FILE *fp;
 
 	if (!out || pid <= 0 || !so_name || !so_name[0])
@@ -34,6 +37,8 @@ int kt_resolve_module_maps(int32_t pid, const char *so_name, struct kt_module_ma
 		unsigned long long inode = 0;
 		int consumed = 0;
 		const char *mapped;
+		size_t mlen;
+		char mpath[512];
 
 		if (sscanf(line, "%llx-%llx %7s %llx %x:%x %llu %n",
 			&start, &end, perms, &offset, &dev_maj, &dev_min,
@@ -41,25 +46,106 @@ int kt_resolve_module_maps(int32_t pid, const char *so_name, struct kt_module_ma
 			continue;
 
 		mapped = line + consumed;
-		while (*mapped == ' ' || *mapped == '\t')
+		while (*mapped == ' ' || *mapped == '	')
 			mapped++;
-		if (!*mapped || !strstr(mapped, so_name))
+		mlen = strlen(mapped);
+		while (mlen > 0 && (mapped[mlen - 1] == '\n' || mapped[mlen - 1] == '\r' ||
+		    mapped[mlen - 1] == ' '))
+			mlen--;
+		if (!mlen || mlen >= sizeof(mpath))
 			continue;
-
-		if (out->base_addr == 0 || start < out->base_addr)
-			out->base_addr = (uint64_t)start;
-
-		if (strchr(perms, 'x') && end > start && out->range_count < KTRACE_MAX_RANGES) {
-			out->exec_ranges[out->range_count].start = (uint64_t)start;
-			out->exec_ranges[out->range_count].end = (uint64_t)end;
-			out->range_count++;
+		memcpy(mpath, mapped, mlen);
+		mpath[mlen] = '\0';
+		if (strstr(mpath, so_name)) {
+			if (out->base_addr == 0 || start < out->base_addr)
+				out->base_addr = (uint64_t)start;
+			if (strchr(perms, 'x') && end > start && out->range_count < KTRACE_MAX_RANGES) {
+				out->exec_ranges[out->range_count].start = (uint64_t)start;
+				out->exec_ranges[out->range_count].end = (uint64_t)end;
+				out->range_count++;
+			}
+		}
+		if (mlen > 4u && !strcmp(mpath + mlen - 4u, ".apk") && apk_count < 8u) {
+			uint32_t i;
+			int dup = 0;
+			for (i = 0; i < apk_count; i++)
+				if (!strcmp(apks[i], mpath)) {
+					dup = 1;
+					break;
+				}
+			if (!dup)
+				snprintf(apks[apk_count++], sizeof(apks[0]), "%s", mpath);
 		}
 	}
 
 	fclose(fp);
-	if (out->range_count == 0)
+	if (out->range_count != 0)
+		return 0;
+	if (!apk_count)
 		return -ENOENT;
-	return 0;
+
+	{
+		long ps = sysconf(_SC_PAGESIZE);
+		uint64_t page_size = ps > 0 ? (uint64_t)ps : 4096ULL;
+
+		for (uint32_t ai = 0; ai < apk_count; ai++) {
+			struct kt_elf_info elf;
+			if (kt_resolve_file_so(apks[ai], so_name, page_size, &elf) != 0)
+				continue;
+			fp = fopen(path, "r");
+			if (!fp)
+				return -errno;
+			while (fgets(line, sizeof(line), fp)) {
+				unsigned long long start = 0;
+				unsigned long long end = 0;
+				char perms[8] = {0};
+				unsigned long long offset = 0;
+				unsigned int dev_maj = 0;
+				unsigned int dev_min = 0;
+				unsigned long long inode = 0;
+				int consumed = 0;
+				const char *mapped;
+				size_t mlen;
+				char mpath[512];
+
+				if (sscanf(line, "%llx-%llx %7s %llx %x:%x %llu %n",
+					&start, &end, perms, &offset, &dev_maj, &dev_min,
+					&inode, &consumed) < 7)
+					continue;
+				mapped = line + consumed;
+				while (*mapped == ' ' || *mapped == '	')
+					mapped++;
+				mlen = strlen(mapped);
+				while (mlen > 0 && (mapped[mlen - 1] == '\n' ||
+				    mapped[mlen - 1] == '\r' || mapped[mlen - 1] == ' '))
+					mlen--;
+				if (!mlen || mlen >= sizeof(mpath))
+					continue;
+				memcpy(mpath, mapped, mlen);
+				mpath[mlen] = '\0';
+				if (strcmp(mpath, apks[ai]) != 0 || !strchr(perms, 'x'))
+					continue;
+				if (offset != elf.trigger_file_off)
+					continue;
+				if (start < elf.trigger_seg_vaddr)
+					continue;
+				out->base_addr = (uint64_t)start - elf.trigger_seg_vaddr;
+				out->range_count = 0;
+				for (uint32_t r = 0; r < elf.range_count && r < KTRACE_MAX_RANGES; r++) {
+					out->exec_ranges[out->range_count].start =
+						out->base_addr + elf.rel_ranges[r].start;
+					out->exec_ranges[out->range_count].end =
+						out->base_addr + elf.rel_ranges[r].end;
+					out->range_count++;
+				}
+				fclose(fp);
+				if (out->range_count)
+					return 0;
+			}
+			fclose(fp);
+		}
+	}
+	return -ENOENT;
 }
 
 int kt_resolve_va_vma(int32_t pid, uint64_t va, struct ktrace_va_range *out) {

@@ -494,13 +494,49 @@ int kt_find_so_path(const char *so_name, char *out, size_t out_size) {
 	return -ENOENT;
 }
 
+static int lookup_symbol_in_path(const char *path, const char *so_name,
+	const char *sym_name, uint64_t *sym_va_out) {
+	FILE *fp;
+	uint8_t magic[4];
+	uint64_t data_off = 0;
+	int rc;
+
+	fp = fopen(path, "rb");
+	if (!fp)
+		return -errno;
+	if (fread(magic, 1, sizeof(magic), fp) != sizeof(magic)) {
+		fclose(fp);
+		return -EIO;
+	}
+	if (magic[0] == 'P' && magic[1] == 'K' && magic[2] == 3 && magic[3] == 4) {
+		char entry[256];
+		const char *base_so = kt_path_basename(so_name);
+		snprintf(entry, sizeof(entry), "lib/arm64-v8a/%s", base_so);
+		rc = find_zip_stored_entry(fp, entry, &data_off);
+		if (rc != 0) {
+			snprintf(entry, sizeof(entry), "lib/arm64/%s", base_so);
+			rc = find_zip_stored_entry(fp, entry, &data_off);
+		}
+		if (rc != 0) {
+			fclose(fp);
+			return rc;
+		}
+	}
+	rc = lookup_symbol_in_fp(fp, data_off, sym_name, sym_va_out);
+	fclose(fp);
+	return rc;
+}
+
 int kt_resolve_pid_so_symbol(int32_t pid, const char *so_name,
 	const char *sym_name, uint64_t *sym_va_out) {
 	char maps_path[64];
 	char line[1024];
 	char so_path[512] = {0};
+	char apks[8][512];
+	uint32_t apk_count = 0;
 	FILE *fp;
 	int rc = -ENOENT;
+	int last_rc = -ENOENT;
 
 	if (pid <= 0 || !so_name || !so_name[0] || !sym_name || !sym_name[0] || !sym_va_out)
 		return -EINVAL;
@@ -511,28 +547,43 @@ int kt_resolve_pid_so_symbol(int32_t pid, const char *so_name,
 	while (fgets(line, sizeof(line), fp)) {
 		char *slash = strchr(line, '/');
 		const char *base;
+		size_t n;
+		char *end;
 		if (!slash || strstr(slash, " (deleted)"))
 			continue;
-		size_t n = strlen(slash);
+		n = strlen(slash);
 		while (n > 0 && (slash[n - 1] == '\n' || slash[n - 1] == '\r' || slash[n - 1] == ' '))
 			slash[--n] = '\0';
 		base = kt_path_basename(slash);
-		if (strcmp(base, kt_path_basename(so_name)) != 0)
-			continue;
-		if (strlen(slash) >= sizeof(so_path))
-			continue;
-		snprintf(so_path, sizeof(so_path), "%s", slash);
-		break;
+		if (!strcmp(base, kt_path_basename(so_name)) && !so_path[0] &&
+		    strlen(slash) < sizeof(so_path))
+			snprintf(so_path, sizeof(so_path), "%s", slash);
+		end = slash + strlen(slash);
+		if (end - slash > 4 && !strcmp(end - 4, ".apk") && apk_count < 8u) {
+			uint32_t i;
+			int dup = 0;
+			for (i = 0; i < apk_count; i++)
+				if (!strcmp(apks[i], slash)) {
+					dup = 1;
+					break;
+				}
+			if (!dup && strlen(slash) < sizeof(apks[0]))
+				snprintf(apks[apk_count++], sizeof(apks[0]), "%s", slash);
+		}
 	}
 	fclose(fp);
-	if (!so_path[0])
-		return -ENOENT;
-	fp = fopen(so_path, "rb");
-	if (!fp)
-		return -errno;
-	rc = lookup_symbol_in_fp(fp, 0, sym_name, sym_va_out);
-	fclose(fp);
-	return rc;
+	if (so_path[0]) {
+		last_rc = lookup_symbol_in_path(so_path, so_name, sym_name, sym_va_out);
+		if (last_rc == 0)
+			return 0;
+	}
+	for (uint32_t i = 0; i < apk_count; i++) {
+		rc = lookup_symbol_in_path(apks[i], so_name, sym_name, sym_va_out);
+		if (rc == 0)
+			return 0;
+		last_rc = rc;
+	}
+	return last_rc;
 }
 
 int kt_force_stop_pkg(const char *pkg) {

@@ -5,7 +5,7 @@
 #include <stdio.h>
 #include <string.h>
 
-#define KT_CLI_VERSION "0.1.4"
+#define KT_CLI_VERSION "0.1.5"
 
 static int cmd_sym_init(void) {
 	char sym_dir[KT_KSYM_MAX_PATH];
@@ -32,7 +32,7 @@ int main(int argc, char **argv) {
 
 	if (argc == 2 && (!strcmp(argv[1], "version") || !strcmp(argv[1], "--version") ||
 	    !strcmp(argv[1], "-v"))) {
-		printf("ktrace %s (kernel module 0.1.4)\n", KT_CLI_VERSION);
+		printf("ktrace %s (kernel module 0.1.5)\n", KT_CLI_VERSION);
 		return 0;
 	}
 	if (argc == 2 && (!strcmp(argv[1], "help") || !strcmp(argv[1], "--help") ||

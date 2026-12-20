@@ -9,16 +9,23 @@
 
 #define KTRACE_MAGIC 0x4B545243u
 #define KTRACE_ABI_MAJOR 2u
-#define KTRACE_ABI_MINOR 6u
+#define KTRACE_ABI_MINOR 7u
 #define KTRACE_ABI_REQUEST_MINOR 3u
 #define KTRACE_ABI_SNAP_STATS_MINOR 4u
 #define KTRACE_ABI_VEC_STATS_MINOR 5u
+#define KTRACE_ABI_TRIGGER_STATS_MINOR 7u
 #define KTRACE_PRCTL_RPC 0x54524301u
 
 #define KTRACE_MAX_RANGES 16u
 #define KTRACE_MAX_THREADS 64u
 #define KTRACE_MAX_MATCH_NAME 64u
 #define KTRACE_MAX_SNAP_RULES 64u
+#define KTRACE_MAX_DUMP_RULES 4u
+#define KTRACE_MAX_COND_RULES 4u
+#define KTRACE_MAX_BREAKPOINTS 8u
+#define KTRACE_MAX_WATCH_RULES 4u
+#define KTRACE_MAX_PTR_CHAINS 16u
+#define KTRACE_PTR_MAX_DEPTH 3u
 
 #define KTRACE_REG_BIT_SP     (1ULL << 31)
 #define KTRACE_REG_BIT_PSTATE (1ULL << 32)
@@ -134,6 +141,66 @@ enum ktrace_snap_rule_flags {
 	KTRACE_SNAP_NONZERO_FD = 1u << 6,
 	KTRACE_SNAP_PTR_ADD = 1u << 7,
 	KTRACE_SNAP_LEN_STR = 1u << 8,
+	KTRACE_SNAP_LEN_IMM = 1u << 9,
+};
+
+struct ktrace_ptr_chain {
+	int32_t add[KTRACE_PTR_MAX_DEPTH];
+	uint8_t depth;
+	uint8_t widths;
+	uint16_t reserved;
+};
+
+struct ktrace_watch_rule {
+	uint64_t va;
+	uint32_t len;
+	uint32_t type;
+};
+
+enum ktrace_watch_type {
+	KTRACE_WATCH_READ = 1u,
+	KTRACE_WATCH_WRITE = 2u,
+	KTRACE_WATCH_RW = 3u,
+};
+
+enum ktrace_bp_flags {
+	KTRACE_BP_FLAG_ABS = 1u << 0,
+	KTRACE_BP_FLAG_DUMP = 1u << 1,
+	KTRACE_BP_FLAG_STOP = 1u << 2,
+};
+
+struct ktrace_breakpoint {
+	uint64_t va;
+	uint32_t flags;
+	uint32_t reserved;
+};
+
+enum ktrace_cond_kind {
+	KTRACE_COND_REG = 0,
+	KTRACE_COND_PC = 1,
+	KTRACE_COND_MEM32 = 2,
+	KTRACE_COND_MEM64 = 3,
+};
+
+enum ktrace_cond_op {
+	KTRACE_COND_EQ = 0,
+	KTRACE_COND_NE = 1,
+	KTRACE_COND_LT = 2,
+	KTRACE_COND_LE = 3,
+	KTRACE_COND_GT = 4,
+	KTRACE_COND_GE = 5,
+};
+
+#define KTRACE_COND_FLAG_ADDR_REG (1u << 0)
+
+struct ktrace_cond_rule {
+	uint64_t value;
+	uint64_t addr;
+	uint8_t kind;
+	uint8_t op;
+	uint8_t reg;
+	uint8_t flags;
+	uint32_t reserved;
 };
 
 struct ktrace_snap_rule {
@@ -161,11 +228,25 @@ struct ktrace_config_req {
 	uint64_t match_file_off;
 	uint64_t match_seg_vaddr;
 	uint64_t deferred_entry_off;
+	uint64_t module_base;
 	char match_name[KTRACE_MAX_MATCH_NAME];
 	struct ktrace_va_range ranges[KTRACE_MAX_RANGES];
 	uint32_t snap_cap;
 	uint32_t max_calls;
 	struct ktrace_snap_rule snap_rules[KTRACE_MAX_SNAP_RULES];
+	uint32_t ptr_chain_count;
+	uint32_t watch_count;
+	uint32_t watch_dump_bytes;
+	uint32_t cond_count;
+	uint32_t cond_max_hits;
+	uint32_t dump_count;
+	uint32_t bp_count;
+	uint32_t reserved0;
+	struct ktrace_ptr_chain ptr_chains[KTRACE_MAX_PTR_CHAINS];
+	struct ktrace_watch_rule watch_rules[KTRACE_MAX_WATCH_RULES];
+	struct ktrace_breakpoint bp_rules[KTRACE_MAX_BREAKPOINTS];
+	struct ktrace_cond_rule cond_rules[KTRACE_MAX_COND_RULES];
+	struct ktrace_snap_rule dump_rules[KTRACE_MAX_DUMP_RULES];
 };
 
 struct ktrace_drain_req {
@@ -189,6 +270,7 @@ enum ktrace_stop_reason {
 	KTRACE_STOP_LOOP,
 	KTRACE_STOP_RANGE,
 	KTRACE_STOP_ERROR,
+	KTRACE_STOP_BREAKPOINT,
 };
 
 struct ktrace_status_rsp {
@@ -213,6 +295,9 @@ struct ktrace_status_rsp {
 	uint32_t stop_reason;
 	uint32_t snap_read_errors;
 	uint64_t vec_missing;
+	uint64_t watch_hits;
+	uint64_t cond_hits;
+	uint64_t bp_hits;
 };
 
 #define KTRACE_STATUS_BASE_SIZE __builtin_offsetof(struct ktrace_status_rsp, produced_bytes)

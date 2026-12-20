@@ -8,16 +8,54 @@
 #define KT_SNAP_CAP_MIN 64u
 #define KT_SNAP_CAP_MAX 65536u
 
+struct kt_ptr_spec {
+	uint8_t reg;
+	uint8_t flags;
+	uint8_t depth;
+	uint8_t widths;
+	int32_t add;
+	int32_t steps[KTRACE_PTR_MAX_DEPTH];
+};
+
 struct kt_snap_spec {
 	char lib_name[64];
 	char sym_name[128];
 	uint32_t max_bytes;
 	uint8_t when;
-	uint8_t ptr_reg;
 	uint8_t len_reg;
 	uint8_t mul_reg;
+	uint8_t pad;
+	uint32_t len_flags;
+	struct kt_ptr_spec ptr;
+};
+
+struct kt_dump_spec {
+	uint32_t max_bytes;
+	uint8_t len_reg;
+	uint8_t mul_reg;
+	uint8_t pad[2];
+	uint32_t len_flags;
+	struct kt_ptr_spec ptr;
+};
+
+struct kt_cond_spec {
+	uint64_t value;
+	uint64_t addr;
+	uint8_t kind;
+	uint8_t op;
+	uint8_t reg;
+	uint8_t flags;
+};
+
+struct kt_bp_spec {
+	uint64_t value;
 	uint32_t flags;
-	int32_t ptr_add;
+};
+
+struct kt_watch_spec {
+	uint64_t va;
+	uint32_t len;
+	uint32_t type;
 };
 
 struct kt_options {
@@ -41,10 +79,21 @@ struct kt_options {
 	int auto_launch;
 	int include_syms;
 	int pin_big;
+	uint32_t watch_dump_bytes;
+	uint32_t cond_max_hits;
+	int watch_dump_set;
 	uint32_t extra_count;
 	struct ktrace_va_range extra_ranges[KTRACE_MAX_RANGES];
 	uint32_t snap_spec_count;
 	struct kt_snap_spec snap_specs[KT_MAX_CUSTOM_SNAPS];
+	uint32_t dump_count;
+	struct kt_dump_spec dump_specs[KTRACE_MAX_DUMP_RULES];
+	uint32_t cond_count;
+	struct kt_cond_spec cond_specs[KTRACE_MAX_COND_RULES];
+	uint32_t watch_count;
+	struct kt_watch_spec watch_specs[KTRACE_MAX_WATCH_RULES];
+	uint32_t bp_count;
+	struct kt_bp_spec bp_specs[KTRACE_MAX_BREAKPOINTS];
 };
 
 void kt_print_usage(const char *prog);

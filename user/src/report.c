@@ -17,6 +17,8 @@ static const char *reason_name(uint32_t reason) {
 		return "range-exit";
 	case KTRACE_STOP_ERROR:
 		return "error";
+	case KTRACE_STOP_BREAKPOINT:
+		return "breakpoint";
 	default:
 		return "unknown";
 	}
@@ -75,6 +77,12 @@ static void print_accounting(const struct ktrace_status_rsp *st, uint32_t cfg_fl
 		(unsigned long long)st->loop_breaks);
 	if (st->hdr.abi_minor >= KTRACE_ABI_SNAP_STATS_MINOR || st->snap_read_errors)
 		printf(" snap_read_errors=%u", st->snap_read_errors);
+	if (st->hdr.abi_minor >= KTRACE_ABI_TRIGGER_STATS_MINOR &&
+	    st->hdr.struct_size >= sizeof(*st))
+		printf(" watch_hits=%llu cond_hits=%llu bp_hits=%llu",
+			(unsigned long long)st->watch_hits,
+			(unsigned long long)st->cond_hits,
+			(unsigned long long)st->bp_hits);
 }
 
 void kt_print_status(const struct ktrace_status_rsp *st) {

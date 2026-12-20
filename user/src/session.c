@@ -31,6 +31,20 @@ static uint64_t monotonic_ms(void) {
 static void print_start(const struct kt_session *s, const struct kt_options *o) {
 	const struct ktrace_config_req *cfg = &s->cfg;
 
+	if (o->watch_count) {
+		uint32_t i;
+		printf("watching pid=%d rules=%u dump=%u", o->pid, o->watch_count,
+			o->watch_dump_bytes);
+		for (i = 0; i < o->watch_count; i++)
+			printf(" watch%u=0x%llx/%u/%u", i,
+				(unsigned long long)o->watch_specs[i].va,
+				o->watch_specs[i].len, o->watch_specs[i].type);
+		printf(" lossless=%d buf=%uMB -> %s\n",
+			!(o->flags & KTRACE_CFG_NO_LOSSLESS),
+			s->output.writer.chunk_count * KT_CHUNK_MB, o->out_path);
+		fflush(stdout);
+		return;
+	}
 	if (o->flags & KTRACE_CFG_DEFERRED_MMAP) {
 		printf("armed deferred uid=%u match=%s file_off=0x%llx seg_va=0x%llx entry_off=0x%llx ",
 			cfg->target_uid, cfg->match_name,

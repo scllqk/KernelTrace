@@ -77,6 +77,7 @@ struct kt_kapi_syms {
 	kt_msleep_fn_t msleep;
 	kt_fpsimd_fn_t fpsimd_restore_current_state;
 	kt_fpsimd_fn_t fpsimd_save;
+	void *watchpoint_handler;
 };
 
 struct kt_kapi_ctx {

@@ -20,6 +20,7 @@ enum kt_thread_state {
 	KT_THR_SKIP_CALL = 6,
 	KT_THR_CALL_REARM = 7,
 	KT_THR_BP_REPLAY = 8,
+	KT_THR_WATCH = 9,
 };
 
 enum kt_replay_kind {
@@ -64,8 +65,11 @@ struct ktrace_status_rsp;
 void engine_reset(void);
 int engine_single_step(struct pt_regs *regs);
 int engine_breakpoint(struct pt_regs *regs);
+int engine_watchpoint(struct pt_regs *regs, uint64_t addr);
 void engine_on_schedule(void);
 void engine_arm_current(uint64_t entry_pc, int32_t tid);
+void engine_arm_all(void);
+void engine_release_watch_slots(void);
 void engine_begin_drain_stop(void);
 void engine_wait_bp_idle(uint32_t max_wait_ms);
 void engine_get_status(struct ktrace_status_rsp *out);

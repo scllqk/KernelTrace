@@ -73,6 +73,8 @@ static int resolve_symbols(void) {
 		(kt_fpsimd_fn_t)kallsyms_lookup_name("fpsimd_restore_current_state");
 	g_kapi.syms.fpsimd_save =
 		(kt_fpsimd_fn_t)kallsyms_lookup_name("fpsimd_save");
+	g_kapi.syms.watchpoint_handler =
+		(void *)kallsyms_lookup_name("watchpoint_handler");
 
 	if (!g_kapi.syms.single_step_handler ||
 	    !g_kapi.syms.breakpoint_handler ||

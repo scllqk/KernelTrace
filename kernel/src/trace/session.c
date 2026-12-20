@@ -133,14 +133,90 @@ static int validate_config(const struct ktrace_config_req *cfg) {
 		if (cfg->ranges[i].end <= cfg->ranges[i].start)
 			return -EINVAL;
 	}
+	if (cfg->ptr_chain_count > KTRACE_MAX_PTR_CHAINS)
+		return -EINVAL;
+	for (i = 0; i < cfg->ptr_chain_count; i++) {
+		const struct ktrace_ptr_chain *c = &cfg->ptr_chains[i];
+		if (!c->depth || c->depth > KTRACE_PTR_MAX_DEPTH)
+			return -EINVAL;
+		if (c->widths & (uint8_t)~(0xffu >> (8u - c->depth)))
+			return -EINVAL;
+	}
 	if (cfg->snap_rule_count > KTRACE_MAX_SNAP_RULES)
 		return -EINVAL;
 	for (i = 0; i < cfg->snap_rule_count; i++) {
 		const struct ktrace_snap_rule *r = &cfg->snap_rules[i];
+		uint32_t chain;
 		if (!r->target_va || !r->when)
 			return -EINVAL;
-		if (r->ptr_reg >= 8u || r->len_reg >= 8u || r->mul_reg >= 8u)
+		if (r->len_reg >= 8u || r->mul_reg >= 8u)
 			return -EINVAL;
+		chain = (uint32_t)((r->ptr_reg >> 3) & 0x1fu);
+		if (chain > cfg->ptr_chain_count || chain > KTRACE_MAX_PTR_CHAINS)
+			return -EINVAL;
+	}
+	if (cfg->dump_count > KTRACE_MAX_DUMP_RULES)
+		return -EINVAL;
+	for (i = 0; i < cfg->dump_count; i++) {
+		const struct ktrace_snap_rule *r = &cfg->dump_rules[i];
+		uint32_t chain;
+		if (r->len_reg >= 8u || r->mul_reg >= 8u)
+			return -EINVAL;
+		chain = (uint32_t)((r->ptr_reg >> 3) & 0x1fu);
+		if (chain > cfg->ptr_chain_count || chain > KTRACE_MAX_PTR_CHAINS)
+			return -EINVAL;
+		if ((r->flags & KTRACE_SNAP_LEN_IMM) &&
+		    (!r->max_bytes || r->max_bytes > KT_SNAP_MAX_BULK_CAP))
+			return -EINVAL;
+	}
+	if (cfg->cond_count > KTRACE_MAX_COND_RULES)
+		return -EINVAL;
+	for (i = 0; i < cfg->cond_count; i++) {
+		const struct ktrace_cond_rule *c = &cfg->cond_rules[i];
+		if (c->kind > KTRACE_COND_MEM64 || c->op > KTRACE_COND_GE)
+			return -EINVAL;
+		if (c->flags & ~KTRACE_COND_FLAG_ADDR_REG)
+			return -EINVAL;
+		if ((c->kind == KTRACE_COND_REG ||
+		     (c->kind != KTRACE_COND_PC && (c->flags & KTRACE_COND_FLAG_ADDR_REG))) &&
+		    c->reg > 32u)
+			return -EINVAL;
+	}
+	if (cfg->bp_count > KTRACE_MAX_BREAKPOINTS)
+		return -EINVAL;
+	for (i = 0; i < cfg->bp_count; i++) {
+		const struct ktrace_breakpoint *bp = &cfg->bp_rules[i];
+		if (!bp->va)
+			return -EINVAL;
+		if (bp->flags & ~(KTRACE_BP_FLAG_ABS | KTRACE_BP_FLAG_DUMP |
+		    KTRACE_BP_FLAG_STOP))
+			return -EINVAL;
+	}
+	if (cfg->watch_count > KTRACE_MAX_WATCH_RULES)
+		return -EINVAL;
+	if (cfg->watch_count) {
+		if (!hooks_support_watch())
+			return -ENOSYS;
+		if (cfg->cfg_flags & (KTRACE_CFG_DEFERRED_MMAP | KTRACE_CFG_MODULE_MODE |
+		    KTRACE_CFG_ONCE | KTRACE_CFG_NO_FOLLOW))
+			return -EINVAL;
+		if (cfg->entry_pc)
+			return -EINVAL;
+		if (cfg->watch_dump_bytes > KT_SNAP_MAX_BULK_CAP)
+			return -EINVAL;
+		for (i = 0; i < cfg->watch_count; i++) {
+			const struct ktrace_watch_rule *w = &cfg->watch_rules[i];
+			uint32_t off;
+			if (!w->va || (w->len != 1u && w->len != 2u &&
+			    w->len != 4u && w->len != 8u))
+				return -EINVAL;
+			if (w->type != KTRACE_WATCH_READ && w->type != KTRACE_WATCH_WRITE &&
+			    w->type != KTRACE_WATCH_RW)
+				return -EINVAL;
+			off = (uint32_t)(w->va & 7ULL);
+			if ((w->len == 8u && off) || off + w->len > 8u)
+				return -EINVAL;
+		}
 	}
 	return 0;
 }
@@ -170,7 +246,7 @@ static void start_session(const struct ktrace_config_req *cfg) {
 
 	engine_reset();
 	memcpy(&g_run_cfg, cfg, sizeof(g_run_cfg));
-	g_target.base = 0;
+	g_target.base = deferred ? 0 : g_run_cfg.module_base;
 	g_target.range_count = deferred ? 0 : g_run_cfg.range_count;
 	g_target.entry_pc = deferred ? 0 : g_run_cfg.entry_pc;
 	memcpy(g_target.ranges, g_run_cfg.ranges, g_target.range_count * sizeof(g_target.ranges[0]));
@@ -229,6 +305,8 @@ done:
 	kapi_spin_unlock_irqrestore(&g_session_lock, flags);
 	if (!rc)
 		log_start(&cfg);
+	if (!rc)
+		engine_arm_all();
 	return rc;
 }
 
@@ -252,6 +330,7 @@ int tracer_stop(void) {
 			(unsigned long long)ring_dropped_total());
 	hwbp_clear_all_cpus();
 	engine_wait_bp_idle(500u);
+	engine_release_watch_slots();
 
 	flags = kapi_spin_lock_irqsave(&g_session_lock);
 	g_stops_in_progress--;

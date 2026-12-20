@@ -8,6 +8,7 @@
 int hooks_install(void);
 void hooks_uninstall(void);
 int hooks_support_mmap(void);
+int hooks_support_watch(void);
 int hooks_try_pause(void);
 void hooks_resume(void);
 

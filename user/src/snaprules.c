@@ -1,4 +1,6 @@
 #include "snaprules.h"
+
+#include <errno.h>
 #include "trailer.h"
 
 #include <dirent.h>
@@ -176,20 +178,58 @@ static struct kt_snap_lib_cache *load_lib_cache(struct kt_snap_lib_cache *cache,
 	return entry;
 }
 
-static void add_rule_unique(struct ktrace_config_req *cfg,
+static int add_rule_unique(struct ktrace_config_req *cfg,
 	const struct ktrace_snap_rule *rule) {
 	uint32_t i;
 
 	if (!rule->target_va || !rule->when || cfg->snap_rule_count >= KTRACE_MAX_SNAP_RULES)
-		return;
+		return 0;
 	for (i = 0; i < cfg->snap_rule_count; i++) {
 		const struct ktrace_snap_rule *cur = &cfg->snap_rules[i];
 		if (cur->target_va == rule->target_va && cur->when == rule->when &&
 		    cur->ptr_reg == rule->ptr_reg && cur->len_reg == rule->len_reg &&
 		    cur->flags == rule->flags && cur->reserved == rule->reserved)
-			return;
+			return 0;
 	}
 	cfg->snap_rules[cfg->snap_rule_count++] = *rule;
+	return 1;
+}
+
+static int add_ptr_chain(struct ktrace_config_req *cfg, const struct kt_ptr_spec *p,
+	uint8_t *chain_id) {
+	uint32_t i;
+	uint32_t j;
+
+	*chain_id = 0;
+	if (!p || !p->depth)
+		return 0;
+	if (p->depth > KTRACE_PTR_MAX_DEPTH)
+		return -EINVAL;
+	for (i = 0; i < cfg->ptr_chain_count; i++) {
+		const struct ktrace_ptr_chain *c = &cfg->ptr_chains[i];
+		if (c->depth != p->depth || c->widths != p->widths)
+			continue;
+		for (j = 0; j < p->depth; j++)
+			if (c->add[j] != p->steps[j])
+				break;
+		if (j == p->depth) {
+			*chain_id = (uint8_t)(i + 1u);
+			return 0;
+		}
+	}
+	if (cfg->ptr_chain_count >= KTRACE_MAX_PTR_CHAINS)
+		return -ENOSPC;
+	{
+		struct ktrace_ptr_chain *c = &cfg->ptr_chains[cfg->ptr_chain_count];
+		memset(c, 0, sizeof(*c));
+		c->depth = p->depth;
+		c->widths = p->widths;
+		for (j = 0; j < p->depth; j++)
+			c->add[j] = p->steps[j];
+		cfg->ptr_chain_count++;
+		*chain_id = (uint8_t)cfg->ptr_chain_count;
+	}
+	return 0;
 }
 
 int kt_snaprules_populate(struct ktrace_config_req *cfg,
@@ -201,12 +241,36 @@ int kt_snaprules_populate(struct ktrace_config_req *cfg,
 	const char *maps = maps_text;
 	uint32_t i;
 	size_t b;
+	int rc = 0;
 
-	if (!cfg || !o || (o->flags & KTRACE_CFG_NO_SNAP))
+	if (!cfg || !o)
+		return -EINVAL;
+
+	if (o->flags & KTRACE_CFG_NO_SNAP)
 		return 0;
-
 	cfg->snap_cap = o->snap_cap;
 	cfg->snap_rule_count = 0;
+	cfg->dump_count = 0;
+	cfg->ptr_chain_count = 0;
+
+	for (i = 0; i < o->dump_count && i < KTRACE_MAX_DUMP_RULES; i++) {
+		const struct kt_dump_spec *d = &o->dump_specs[i];
+		struct ktrace_snap_rule r;
+		uint8_t chain = 0;
+
+		memset(&r, 0, sizeof(r));
+		rc = add_ptr_chain(cfg, &d->ptr, &chain);
+		if (rc)
+			return rc;
+		r.max_bytes = d->max_bytes;
+		r.when = 0;
+		r.ptr_reg = (uint8_t)((d->ptr.reg & 7u) | (chain << 3));
+		r.len_reg = d->len_reg;
+		r.mul_reg = d->mul_reg;
+		r.flags = d->len_flags | d->ptr.flags;
+		r.reserved = (uint32_t)d->ptr.add;
+		cfg->dump_rules[cfg->dump_count++] = r;
+	}
 
 	if (!maps || !maps[0]) {
 		int32_t zpid = find_zygote64_pid();
@@ -225,19 +289,23 @@ int kt_snaprules_populate(struct ktrace_config_req *cfg,
 		struct kt_snap_lib_cache *lib = load_lib_cache(cache, &cache_count,
 			sym_dir, maps, s->lib_name);
 		uint32_t sym_off = 0;
+		uint8_t chain = 0;
 		struct ktrace_snap_rule r;
 
 		if (!lib || kt_symbols_lookup(lib->blob, lib->blob_len, s->sym_name, &sym_off) != 0)
 			continue;
+		rc = add_ptr_chain(cfg, &s->ptr, &chain);
+		if (rc)
+			goto out;
 		memset(&r, 0, sizeof(r));
 		r.target_va = lib->base_va + (uint64_t)sym_off;
 		r.max_bytes = s->max_bytes;
 		r.when = s->when;
-		r.ptr_reg = s->ptr_reg;
+		r.ptr_reg = (uint8_t)((s->ptr.reg & 7u) | (chain << 3));
 		r.len_reg = s->len_reg;
 		r.mul_reg = s->mul_reg;
-		r.flags = s->flags;
-		r.reserved = (uint32_t)s->ptr_add;
+		r.flags = s->len_flags | s->ptr.flags;
+		r.reserved = (uint32_t)s->ptr.add;
 		add_rule_unique(cfg, &r);
 	}
 
@@ -261,8 +329,9 @@ int kt_snaprules_populate(struct ktrace_config_req *cfg,
 		add_rule_unique(cfg, &r);
 	}
 
+out:
 	for (i = 0; i < cache_count; i++)
 		free(cache[i].blob);
 	kt_maps_buf_free(&fallback_maps);
-	return 0;
+	return rc;
 }
