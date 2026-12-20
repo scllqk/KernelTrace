@@ -595,13 +595,65 @@ int kt_force_stop_pkg(const char *pkg) {
 	return system(cmd) == 0 ? 0 : -EIO;
 }
 
-int kt_launch_pkg(const char *pkg) {
-	char cmd[384];
+static int build_launch_component(const char *pkg, const char *activity,
+	char *out, size_t out_size) {
+	size_t plen;
+	size_t i;
+
+	if (!pkg || !activity || !activity[0] || !out)
+		return -EINVAL;
+	plen = strlen(pkg);
+	if (!strchr(activity, '/')) {
+		if (strlen(activity) + plen + 2u > out_size)
+			return -ENAMETOOLONG;
+		snprintf(out, out_size, "%s/%s", pkg, activity);
+	} else {
+		if (strncmp(activity, pkg, plen) != 0 || activity[plen] != '/')
+			return -EINVAL;
+		if (strlen(activity) >= out_size)
+			return -ENAMETOOLONG;
+		snprintf(out, out_size, "%s", activity);
+	}
+	i = plen + 1u;
+	if (!out[i])
+		return -EINVAL;
+	for (; out[i]; i++) {
+		unsigned char c = (unsigned char)out[i];
+		if (!isalnum(c) && c != '.' && c != '_' && c != '$')
+			return -EINVAL;
+	}
+	return 0;
+}
+
+int kt_launch_pkg_activity(const char *pkg, const char *activity, uint32_t retries) {
+	char cmd[640];
+	char component[512];
+	uint32_t attempt;
 
 	if (!kt_valid_pkg_name(pkg))
 		return -EINVAL;
-	snprintf(cmd, sizeof(cmd),
-		"monkey -p %s -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1 &",
-		pkg);
-	return system(cmd) == 0 ? 0 : -EIO;
+	if (activity && build_launch_component(pkg, activity, component, sizeof(component)) != 0)
+		return -EINVAL;
+	if (!retries)
+		retries = 1;
+	if (retries > 10u)
+		retries = 10u;
+	for (attempt = 0; attempt < retries; attempt++) {
+		if (activity)
+			snprintf(cmd, sizeof(cmd),
+				"am start -n %s >/dev/null 2>&1", component);
+		else
+			snprintf(cmd, sizeof(cmd),
+				"monkey -p %s -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1",
+				pkg);
+		if (system(cmd) == 0)
+			return 0;
+		if (attempt + 1u < retries)
+			usleep(500000);
+	}
+	return -EIO;
+}
+
+int kt_launch_pkg(const char *pkg) {
+	return kt_launch_pkg_activity(pkg, NULL, 1);
 }

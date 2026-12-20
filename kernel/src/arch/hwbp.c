@@ -153,6 +153,14 @@ void hwbp_exit(void) {
 	hwbp_clear_all_cpus();
 }
 
+uint32_t hwbp_brp_slots(void) {
+	return g_usable_slots;
+}
+
+uint32_t hwbp_watch_slots(void) {
+	return g_wp_slots;
+}
+
 int hwbp_set_current(enum kt_hwbp_slot slot, uint64_t va) {
 	uint64_t flags;
 	uint16_t cpu;

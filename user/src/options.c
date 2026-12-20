@@ -44,8 +44,11 @@ void kt_print_usage(const char *prog) {
 		"  --bp-va <hex_va>[:dump|stop|dump+stop]   absolute address breakpoint\n"
 		"  --cond <lhs><op><rhs>                    condition trigger, ANDed when repeated\n"
 		"       lhs: x0..x30|sp|lr|pc|mem32[reg+off]|mem64[reg+off]|mem32[abs]; op: == != < <= > >=\n"
-		"  --cond-max <N>                           max condition dumps (0 unlimited)\n"
+		"  --cond-max <N>                           max condition hits/dumps (0 unlimited)\n"
+		"  --cond-stop                              stop when the condition matches (no --dump needed)\n"
 		"  --dump <ptr_expr>:<len|str>[:max]        memory dump used on cond/bp/watch hits\n"
+		"  --launch-activity <pkg/act>              launch specific activity with --pkg --launch\n"
+		"  --launch-retries <N>                     launch attempts for --launch (1..10)\n"
 		"  --snap-fn ptr_expr: x0..x7 or ret (+offset), brackets dereference 64-bit pointers;\n"
 		"       [expr], [[expr]+off], u32[expr] for 32-bit dereference; length: reg, ret, *reg,\n"
 		"       *64reg, reg*reg, ret*reg, str. dump literal length is bytes (e.g. 64).\n");
@@ -652,6 +655,7 @@ int kt_parse_options(int argc, char **argv, struct kt_options *o) {
 		.out_path = "trace.ktr",
 		.include_syms = 1,
 		.watch_dump_bytes = 64,
+		.launch_retries = 1,
 	};
 	if (argc < 4) {
 		kt_print_usage(argv[0]);
@@ -700,10 +704,14 @@ int kt_parse_options(int argc, char **argv, struct kt_options *o) {
 			o->pin_big = 1;
 		else if (!strcmp(arg, "--launch"))
 			o->auto_launch = 1;
+		else if (!strcmp(arg, "--cond-stop"))
+			o->flags |= KTRACE_CFG_COND_STOP;
 		else if (i >= argc || !argv[i][0] || !strncmp(argv[i], "--", 2))
 			return invalid(arg);
 		else if (!strcmp(arg, "--out"))
 			o->out_path = argv[i++];
+		else if (!strcmp(arg, "--launch-activity"))
+			o->launch_activity = argv[i++];
 		else if (!strcmp(arg, "--snap-cap")) {
 			if (!number(argv[i++], 10, KT_SNAP_CAP_MAX, &value, NULL) || value < KT_SNAP_CAP_MIN)
 				return invalid("--snap-cap");
@@ -782,6 +790,10 @@ int kt_parse_options(int argc, char **argv, struct kt_options *o) {
 				o->max_calls = (uint32_t)value;
 			} else if (!strcmp(arg, "--duration")) {
 				o->duration_ms = value * 1000;
+			} else if (!strcmp(arg, "--launch-retries")) {
+				if (value < 1 || value > 10)
+					return invalid(arg);
+				o->launch_retries = (uint32_t)value;
 			} else {
 				return invalid(arg);
 			}
@@ -789,6 +801,8 @@ int kt_parse_options(int argc, char **argv, struct kt_options *o) {
 	}
 	if (o->auto_launch && !o->pkg)
 		return invalid("--launch");
+	if (o->launch_activity && !o->auto_launch)
+		return invalid("--launch-activity");
 	if (o->so_path && o->pid)
 		return invalid("--so-path");
 	if (!o->pid && !o->pkg && !o->so_path &&
@@ -813,18 +827,35 @@ int kt_parse_options(int argc, char **argv, struct kt_options *o) {
 	    !(o->has_entry || o->entry_sym) || (o->flags & KTRACE_CFG_MODULE_MODE)))
 		return invalid("--count");
 	if (o->watch_count) {
-		if (!o->pid || (o->flags & (KTRACE_CFG_DEFERRED_MMAP |
-		    KTRACE_CFG_MODULE_MODE | KTRACE_CFG_ONCE | KTRACE_CFG_NO_FOLLOW)) ||
-		    o->has_entry || o->entry_sym || o->max_calls || o->max_steps ||
-		    o->cond_count || o->bp_count)
-			return invalid("--watch");
+		int has_entry = (o->has_entry || o->entry_sym) ? 1 : 0;
+
+		if (!has_entry) {
+			if (!o->pid || (o->flags & (KTRACE_CFG_DEFERRED_MMAP |
+			    KTRACE_CFG_MODULE_MODE | KTRACE_CFG_ONCE | KTRACE_CFG_NO_FOLLOW)) ||
+			    o->max_calls || o->max_steps || o->cond_count || o->bp_count)
+				return invalid("--watch");
+		}
 	} else if (o->watch_dump_set) {
 		return invalid("--watch-dump");
 	}
-	if (o->cond_count && !o->dump_count) {
-		fprintf(stderr, "--cond requires --dump\n");
+	{
+		int has_entry = (o->has_entry || o->entry_sym) ? 1 : 0;
+
+		if (!has_entry && o->bp_count && !o->watch_count) {
+			if (o->flags & (KTRACE_CFG_DEFERRED_MMAP | KTRACE_CFG_MODULE_MODE |
+			    KTRACE_CFG_ONCE | KTRACE_CFG_NO_FOLLOW))
+				return invalid("--bp");
+			if (!o->pid || o->max_calls)
+				return invalid("--bp");
+		}
+	}
+	if (o->cond_count && !o->dump_count &&
+	    !(o->flags & KTRACE_CFG_COND_STOP)) {
+		fprintf(stderr, "--cond requires --dump or --cond-stop\n");
 		return 1;
 	}
+	if ((o->flags & KTRACE_CFG_COND_STOP) && !o->cond_count)
+		return invalid("--cond-stop");
 	if (has_bp_dump(o) && !o->dump_count) {
 		fprintf(stderr, "--bp dump requires --dump\n");
 		return 1;
@@ -833,7 +864,8 @@ int kt_parse_options(int argc, char **argv, struct kt_options *o) {
 		return invalid("--cond-max");
 	if ((o->flags & KTRACE_CFG_NO_SNAP) &&
 	    ((o->flags & KTRACE_CFG_SNAP_RAW) || o->snap_cap || o->snap_spec_count ||
-	     o->dump_count || o->cond_count || (o->watch_count && o->watch_dump_bytes)))
+	     o->dump_count || (o->cond_count && !(o->flags & KTRACE_CFG_COND_STOP)) ||
+	     (o->watch_count && o->watch_dump_bytes)))
 		return invalid("--no-snap");
 	return 0;
 }

@@ -24,6 +24,7 @@ const struct ktrace_config_req *session_config(void);
 int session_running(void);
 int session_draining(void);
 int session_waiting_mmap(void);
+int session_entryless_mode(void);
 void session_finish(enum ktrace_stop_reason reason);
 void session_on_mmap(const struct kt_mapping *mapping);
 

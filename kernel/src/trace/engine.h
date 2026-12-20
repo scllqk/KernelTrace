@@ -21,6 +21,7 @@ enum kt_thread_state {
 	KT_THR_CALL_REARM = 7,
 	KT_THR_BP_REPLAY = 8,
 	KT_THR_WATCH = 9,
+	KT_THR_BP_ONLY = 10,
 };
 
 enum kt_replay_kind {
@@ -55,6 +56,10 @@ struct kt_thread_slot {
 	uint16_t replay_kind;
 	uint64_t step_count;
 	uint64_t last_pc;
+	uint8_t watch_resume;
+	uint8_t watch_rearm;
+	uint8_t bp_resume;
+	uint8_t pad0;
 	struct kt_reg_history history;
 	struct kt_snap_state snap;
 };

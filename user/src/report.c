@@ -19,6 +19,8 @@ static const char *reason_name(uint32_t reason) {
 		return "error";
 	case KTRACE_STOP_BREAKPOINT:
 		return "breakpoint";
+	case KTRACE_STOP_CONDITION:
+		return "condition";
 	default:
 		return "unknown";
 	}
@@ -95,6 +97,9 @@ void kt_print_status(const struct ktrace_status_rsp *st) {
 		(unsigned long long)st->atomic_skips, (unsigned long long)st->ext_skips,
 		st->kernel_version, st->btf_ready);
 	print_accounting(st, 0, 0, 0);
+	if (st->hdr.abi_minor >= KTRACE_ABI_HW_CAPS_MINOR &&
+	    st->hdr.struct_size >= sizeof(*st))
+		printf(" brp_slots=%u wrp_slots=%u", st->brp_slots, st->wrp_slots);
 	putchar('\n');
 }
 

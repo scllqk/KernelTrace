@@ -9,11 +9,12 @@
 
 #define KTRACE_MAGIC 0x4B545243u
 #define KTRACE_ABI_MAJOR 2u
-#define KTRACE_ABI_MINOR 7u
+#define KTRACE_ABI_MINOR 8u
 #define KTRACE_ABI_REQUEST_MINOR 3u
 #define KTRACE_ABI_SNAP_STATS_MINOR 4u
 #define KTRACE_ABI_VEC_STATS_MINOR 5u
 #define KTRACE_ABI_TRIGGER_STATS_MINOR 7u
+#define KTRACE_ABI_HW_CAPS_MINOR 8u
 #define KTRACE_PRCTL_RPC 0x54524301u
 
 #define KTRACE_MAX_RANGES 16u
@@ -124,6 +125,7 @@ enum ktrace_cfg_flags {
 	KTRACE_CFG_SNAP_RAW = 1u << 6,
 	KTRACE_CFG_NO_LOSSLESS = 1u << 7,
 	KTRACE_CFG_NO_VEC = 1u << 8,
+	KTRACE_CFG_COND_STOP = 1u << 9,
 };
 
 enum ktrace_snap_when {
@@ -271,6 +273,7 @@ enum ktrace_stop_reason {
 	KTRACE_STOP_RANGE,
 	KTRACE_STOP_ERROR,
 	KTRACE_STOP_BREAKPOINT,
+	KTRACE_STOP_CONDITION,
 };
 
 struct ktrace_status_rsp {
@@ -298,6 +301,8 @@ struct ktrace_status_rsp {
 	uint64_t watch_hits;
 	uint64_t cond_hits;
 	uint64_t bp_hits;
+	uint32_t brp_slots;
+	uint32_t wrp_slots;
 };
 
 #define KTRACE_STATUS_BASE_SIZE __builtin_offsetof(struct ktrace_status_rsp, produced_bytes)

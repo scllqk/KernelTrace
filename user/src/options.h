@@ -64,6 +64,7 @@ struct kt_options {
 	const char *so_path;
 	const char *entry_sym;
 	const char *out_path;
+	const char *launch_activity;
 	int32_t pid;
 	uint32_t uid;
 	uint32_t flags;
@@ -81,6 +82,7 @@ struct kt_options {
 	int pin_big;
 	uint32_t watch_dump_bytes;
 	uint32_t cond_max_hits;
+	uint32_t launch_retries;
 	int watch_dump_set;
 	uint32_t extra_count;
 	struct ktrace_va_range extra_ranges[KTRACE_MAX_RANGES];

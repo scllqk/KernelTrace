@@ -31,7 +31,7 @@ static uint64_t monotonic_ms(void) {
 static void print_start(const struct kt_session *s, const struct kt_options *o) {
 	const struct ktrace_config_req *cfg = &s->cfg;
 
-	if (o->watch_count) {
+	if (o->watch_count && !o->has_entry && !o->entry_sym) {
 		uint32_t i;
 		printf("watching pid=%d rules=%u dump=%u", o->pid, o->watch_count,
 			o->watch_dump_bytes);
@@ -204,15 +204,47 @@ static void consume(struct kt_session *s, const struct kt_options *o) {
 		kt_writer_recycle(writer, idx);
 }
 
+static const char *rpc_hint(int rc) {
+	switch (rc) {
+	case -ENOSYS:
+		return "required kernel hook unsupported";
+	case -ENOSPC:
+		return "hardware breakpoint/watchpoint slots unavailable";
+	case -EINVAL:
+		return "invalid configuration";
+	case -EBUSY:
+		return "tracer busy";
+	case -ENODEV:
+		return "kernel module not loaded";
+	default:
+		return "error";
+	}
+}
+
 int kt_run(const struct kt_options *o) {
 	struct kt_session s = {0};
 	struct kt_cpu_topo topo;
+	struct ktrace_status_rsp hwst;
 	int rc;
 
 	rc = kt_client_ping();
 	if (rc) {
 		fprintf(stderr, "ABI check failed: %d\n", rc);
 		return 1;
+	}
+	if (kt_client_status(&hwst) == 0 &&
+	    hwst.hdr.abi_minor >= KTRACE_ABI_HW_CAPS_MINOR) {
+		if (o->watch_count && o->watch_count > hwst.wrp_slots) {
+			fprintf(stderr, "watch rules %u exceed hardware WRP slots %u\n",
+				o->watch_count, hwst.wrp_slots);
+			return 1;
+		}
+		if (!(o->has_entry || o->entry_sym) && o->bp_count &&
+		    !o->watch_count && o->bp_count > hwst.brp_slots) {
+			fprintf(stderr, "breakpoints %u exceed hardware BRP slots %u\n",
+				o->bp_count, hwst.brp_slots);
+			return 1;
+		}
 	}
 	if (kt_prepare(&s, o))
 		return 1;
@@ -242,20 +274,21 @@ int kt_run(const struct kt_options *o) {
 	}
 	rc = kt_client_configure(&s.cfg);
 	if (rc) {
-		fprintf(stderr, "configure failed: %d\n", rc);
+		fprintf(stderr, "configure failed: %d (%s)\n", rc, rpc_hint(rc));
 		goto abort;
 	}
 	if (stop_signal)
 		goto abort;
 	rc = kt_client_start();
 	if (rc) {
-		fprintf(stderr, "start failed: %d\n", rc);
+		fprintf(stderr, "start failed: %d (%s)\n", rc, rpc_hint(rc));
 		goto abort;
 	}
 	if (o->pid && s.target_mask && kt_affinity_apply(&s.affinity, o->pid, s.target_mask))
 		fprintf(stderr, "warning: could not apply all requested CPU masks\n");
 	print_start(&s, o);
-	if (o->auto_launch && kt_launch_pkg(o->pkg)) {
+	if (o->auto_launch &&
+	    kt_launch_pkg_activity(o->pkg, o->launch_activity, o->launch_retries)) {
 		fprintf(stderr, "package launch failed\n");
 		s.failed = 1;
 	}

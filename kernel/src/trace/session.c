@@ -47,6 +47,18 @@ int session_waiting_mmap(void) {
 	return __atomic_load_n(&g_waiting_mmap, __ATOMIC_ACQUIRE);
 }
 
+int session_entryless_mode(void) {
+	const struct ktrace_config_req *cfg = &g_run_cfg;
+
+	if (session_waiting_mmap())
+		return 0;
+	if (cfg->cfg_flags & KTRACE_CFG_DEFERRED_MMAP)
+		return 0;
+	if (!cfg->watch_count && !cfg->bp_count)
+		return 0;
+	return __atomic_load_n(&g_target.entry_pc, __ATOMIC_ACQUIRE) == 0;
+}
+
 static void set_stop_reason(enum ktrace_stop_reason reason) {
 	uint32_t unset = KTRACE_STOP_UNKNOWN;
 
@@ -107,6 +119,14 @@ void tracer_exit(void) {
 	tracer_stop();
 	hooks_uninstall();
 	engine_wait_bp_idle(0u);
+}
+
+static int cfg_has_entry(const struct ktrace_config_req *cfg) {
+	if (cfg->entry_pc)
+		return 1;
+	if ((cfg->cfg_flags & KTRACE_CFG_DEFERRED_MMAP) && cfg->deferred_entry_off)
+		return 1;
+	return 0;
 }
 
 static int validate_config(const struct ktrace_config_req *cfg) {
@@ -194,13 +214,25 @@ static int validate_config(const struct ktrace_config_req *cfg) {
 	}
 	if (cfg->watch_count > KTRACE_MAX_WATCH_RULES)
 		return -EINVAL;
-	if (cfg->watch_count) {
-		if (!hooks_support_watch())
-			return -ENOSYS;
+	if (cfg->watch_count && cfg->watch_count > hwbp_watch_slots())
+		return -ENOSPC;
+	if (cfg->watch_count && !cfg_has_entry(cfg) && cfg->bp_count)
+		return -EINVAL;
+	if (!cfg_has_entry(cfg) && !cfg->watch_count && cfg->bp_count) {
 		if (cfg->cfg_flags & (KTRACE_CFG_DEFERRED_MMAP | KTRACE_CFG_MODULE_MODE |
 		    KTRACE_CFG_ONCE | KTRACE_CFG_NO_FOLLOW))
 			return -EINVAL;
-		if (cfg->entry_pc)
+		if (cfg->bp_count > hwbp_brp_slots())
+			return -ENOSPC;
+	}
+	if (cfg->watch_count) {
+		if (!hooks_support_watch())
+			return -ENOSYS;
+		if ((cfg->cfg_flags & KTRACE_CFG_DEFERRED_MMAP) && !cfg->deferred_entry_off)
+			return -EINVAL;
+		if (!cfg_has_entry(cfg) &&
+		    (cfg->cfg_flags & (KTRACE_CFG_DEFERRED_MMAP | KTRACE_CFG_MODULE_MODE |
+		     KTRACE_CFG_ONCE | KTRACE_CFG_NO_FOLLOW)))
 			return -EINVAL;
 		if (cfg->watch_dump_bytes > KT_SNAP_MAX_BULK_CAP)
 			return -EINVAL;
@@ -375,6 +407,8 @@ void tracer_get_status(struct ktrace_status_rsp *out) {
 	out->resolved_entry_pc = g_target.entry_pc;
 	engine_get_status(out);
 	out->stop_reason = __atomic_load_n(&g_stop_reason, __ATOMIC_ACQUIRE);
+	out->brp_slots = hwbp_brp_slots();
+	out->wrp_slots = hwbp_watch_slots();
 	ring_get_status(out);
 	kapi_spin_unlock_irqrestore(&g_session_lock, flags);
 	out->kernel_version = kapi ? kapi->kernel_version : 0;

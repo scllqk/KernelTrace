@@ -29,6 +29,7 @@ int kt_find_so_path(const char *so_name, char *out, size_t out_size);
 int kt_resolve_pid_so_symbol(int32_t pid, const char *so_name,
 	const char *sym_name, uint64_t *sym_va_out);
 int kt_launch_pkg(const char *pkg);
+int kt_launch_pkg_activity(const char *pkg, const char *activity, uint32_t retries);
 int kt_force_stop_pkg(const char *pkg);
 
 #endif

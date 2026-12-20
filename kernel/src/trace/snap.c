@@ -1036,7 +1036,10 @@ int snap_condition_check(struct kt_snap_state *state,
 	uint32_t i;
 	uint32_t count;
 
-	if (!state || !cfg || !regs || (cfg->cfg_flags & KTRACE_CFG_NO_SNAP))
+	if (!state || !cfg || !regs)
+		return 0;
+	if ((cfg->cfg_flags & KTRACE_CFG_NO_SNAP) &&
+	    !(cfg->cfg_flags & KTRACE_CFG_COND_STOP))
 		return 0;
 	count = cfg->cond_count;
 	if (!count)

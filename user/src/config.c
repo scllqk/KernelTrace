@@ -186,7 +186,7 @@ int kt_prepare(struct kt_session *session, const struct kt_options *o) {
 			cfg->deferred_entry_off = sym_va;
 		else if (o->has_entry)
 			cfg->deferred_entry_off = o->entry;
-	} else if (o->watch_count) {
+	} else if (o->watch_count && !o->has_entry && !o->entry_sym) {
 		cfg->target_pid = o->pid;
 		fhdr->target_pid = o->pid;
 		kt_capture_proc_maps(o->pid, &session->maps);
