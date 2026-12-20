@@ -212,6 +212,19 @@ static int validate_config(const struct ktrace_config_req *cfg) {
 		    KTRACE_BP_FLAG_STOP))
 			return -EINVAL;
 	}
+	if (cfg->alt_entry_count > KTRACE_MAX_ALT_ENTRIES)
+		return -EINVAL;
+	if (cfg->alt_entry_count) {
+		if (cfg->cfg_flags & KTRACE_CFG_DEFERRED_MMAP)
+			return -EINVAL;
+		if (!cfg->entry_pc)
+			return -EINVAL;
+		if (hwbp_brp_slots() <= 1u || 1u + cfg->alt_entry_count > hwbp_brp_slots() - 1u)
+			return -ENOSPC;
+		for (i = 0; i < cfg->alt_entry_count; i++)
+			if (!cfg->alt_entry_pc[i])
+				return -EINVAL;
+	}
 	if (cfg->watch_count > KTRACE_MAX_WATCH_RULES)
 		return -EINVAL;
 	if (cfg->watch_count && cfg->watch_count > hwbp_watch_slots())

@@ -4,6 +4,7 @@
 #include <ctype.h>
 #include <elf.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -656,4 +657,263 @@ int kt_launch_pkg_activity(const char *pkg, const char *activity, uint32_t retri
 
 int kt_launch_pkg(const char *pkg) {
 	return kt_launch_pkg_activity(pkg, NULL, 1);
+}
+
+static int mem_read_at(int fd, uint64_t va, void *buf, size_t len) {
+	size_t done = 0;
+
+	while (done < len) {
+		ssize_t n = pread(fd, (char *)buf + done, len - done, (off_t)(va + done));
+		if (n < 0) {
+			if (errno == EINTR)
+				continue;
+			return -EIO;
+		}
+		if (n == 0)
+			return -EIO;
+		done += (size_t)n;
+	}
+	return 0;
+}
+
+static int mem_read_str(int fd, uint64_t va, char *buf, size_t size) {
+	uint64_t start = va;
+	size_t done = 0;
+
+	while (done + 1u < size) {
+		char chunk[64];
+		size_t want = sizeof(chunk);
+		ssize_t n;
+		size_t i;
+
+		if (want > size - 1u - done)
+			want = size - 1u - done;
+		n = pread(fd, chunk, want, (off_t)(start + done));
+		if (n <= 0) {
+			if (n < 0 && errno == EINTR)
+				continue;
+			break;
+		}
+		for (i = 0; i < (size_t)n; i++) {
+			buf[done++] = chunk[i];
+			if (!chunk[i]) {
+				buf[done] = '\0';
+				return 0;
+			}
+		}
+	}
+	buf[done] = '\0';
+	return done ? 0 : -EIO;
+}
+
+static int mem_find_symbol(int fd, uint64_t bias, uint64_t symtab_va,
+	uint64_t strtab_va, uint64_t count, const char *name, uint64_t *va_out) {
+	uint64_t i;
+	char sym_name[192];
+
+	if (!symtab_va || !strtab_va || !count)
+		return -ENOENT;
+	if (count > 131072u)
+		count = 131072u;
+	for (i = 0; i < count; i++) {
+		Elf64_Sym sym;
+
+		if (mem_read_at(fd, symtab_va + i * sizeof(sym), &sym, sizeof(sym)) != 0)
+			continue;
+		if (!sym.st_name)
+			continue;
+		if (mem_read_str(fd, strtab_va + sym.st_name, sym_name, sizeof(sym_name)) != 0)
+			continue;
+		if (strcmp(sym_name, name) == 0 && sym.st_value) {
+			*va_out = bias + sym.st_value;
+			return 0;
+		}
+	}
+	return -ENOENT;
+}
+
+static int mem_elf_sections(int fd, uint64_t base_va, uint64_t bias,
+	const Elf64_Ehdr *eh, const char *name, uint64_t *va_out) {
+	Elf64_Shdr *sh = NULL;
+	uint64_t count;
+	uint64_t i;
+	uint32_t t;
+	uint64_t table_va[2] = {base_va + eh->e_shoff, bias + eh->e_shoff};
+	int rc = -ENOENT;
+
+	if (!eh->e_shoff || !eh->e_shnum || eh->e_shnum > 2048u ||
+	    eh->e_shentsize != sizeof(Elf64_Shdr))
+		return -ENOENT;
+	count = eh->e_shnum;
+	sh = (Elf64_Shdr *)malloc((size_t)count * sizeof(*sh));
+	if (!sh)
+		return -ENOMEM;
+	for (t = 0; t < 2u; t++) {
+		if (mem_read_at(fd, table_va[t], sh, (size_t)count * sizeof(*sh)) != 0)
+			continue;
+		for (i = 0; i < count; i++) {
+			uint64_t sym_va;
+			uint64_t str_va;
+			uint64_t num;
+			Elf64_Shdr *link;
+
+			if (sh[i].sh_type != SHT_SYMTAB && sh[i].sh_type != SHT_DYNSYM)
+				continue;
+			if (!sh[i].sh_link || sh[i].sh_link >= count || sh[i].sh_entsize != sizeof(Elf64_Sym))
+				continue;
+			link = &sh[sh[i].sh_link];
+			sym_va = sh[i].sh_addr ? bias + sh[i].sh_addr : base_va + sh[i].sh_offset;
+			str_va = link->sh_addr ? bias + link->sh_addr : base_va + link->sh_offset;
+			num = sh[i].sh_size / sizeof(Elf64_Sym);
+			if (mem_find_symbol(fd, bias, sym_va, str_va, num, name, va_out) == 0) {
+				rc = 0;
+				break;
+			}
+		}
+		if (rc == 0)
+			break;
+	}
+	free(sh);
+	return rc;
+}
+
+static int mem_elf_dynamic(int fd, uint64_t bias, uint64_t dyn_va,
+	const char *name, uint64_t *va_out) {
+	uint64_t symtab = 0;
+	uint64_t strtab = 0;
+	uint64_t hash = 0;
+	uint64_t gnu_hash = 0;
+	uint64_t count = 0;
+	uint32_t i;
+
+	for (i = 0; i < 256u; i++) {
+		Elf64_Dyn dyn;
+
+		if (mem_read_at(fd, dyn_va + i * sizeof(dyn), &dyn, sizeof(dyn)) != 0)
+			break;
+		if (dyn.d_tag == DT_NULL)
+			break;
+		if (dyn.d_tag == DT_SYMTAB)
+			symtab = dyn.d_un.d_ptr;
+		else if (dyn.d_tag == DT_STRTAB)
+			strtab = dyn.d_un.d_ptr;
+		else if (dyn.d_tag == DT_HASH)
+			hash = dyn.d_un.d_ptr;
+		else if (dyn.d_tag == DT_GNU_HASH)
+			gnu_hash = dyn.d_un.d_ptr;
+	}
+	if (!symtab || !strtab)
+		return -ENOENT;
+	if (hash) {
+		uint32_t hdr[2];
+		if (mem_read_at(fd, bias + hash, hdr, sizeof(hdr)) != 0)
+			return -EIO;
+		count = hdr[1];
+	} else if (gnu_hash) {
+		uint32_t hdr[4];
+		uint64_t buckets_va;
+		uint64_t chains_va;
+		uint64_t max_idx = 0;
+		uint32_t b;
+
+		if (mem_read_at(fd, bias + gnu_hash, hdr, sizeof(hdr)) != 0)
+			return -EIO;
+		buckets_va = bias + gnu_hash + 16u + (uint64_t)hdr[2] * 8u;
+		chains_va = buckets_va + (uint64_t)hdr[0] * 4u;
+		for (b = 0; b < hdr[0]; b++) {
+			uint32_t bucket;
+			uint64_t idx;
+
+			if (mem_read_at(fd, buckets_va + (uint64_t)b * 4u, &bucket, 4) != 0)
+				continue;
+			if (!bucket)
+				continue;
+			idx = bucket;
+			for (;;) {
+				uint32_t chain;
+				if (idx >= 131072u)
+					break;
+				if (mem_read_at(fd, chains_va + (idx - hdr[1]) * 4u, &chain, 4) != 0)
+					break;
+				if (chain & 1u) {
+					idx++;
+					break;
+				}
+				idx++;
+			}
+			if (idx > max_idx)
+				max_idx = idx;
+		}
+		count = max_idx;
+	}
+	return mem_find_symbol(fd, bias, bias + symtab, bias + strtab, count, name, va_out);
+}
+
+int kt_resolve_mem_elf_symbol(int32_t pid, uint64_t base_va, const char *sym_name,
+	struct kt_mem_elf_info *out) {
+	char path[64];
+	int fd;
+	Elf64_Ehdr eh;
+	Elf64_Phdr ph[64];
+	uint32_t i;
+	uint64_t min_vaddr = ~0ULL;
+	uint64_t dyn_va = 0;
+	uint64_t bias;
+	int rc = -ENOENT;
+
+	if (pid <= 0 || !base_va || !sym_name || !sym_name[0] || !out)
+		return -EINVAL;
+	memset(out, 0, sizeof(*out));
+	snprintf(path, sizeof(path), "/proc/%d/mem", pid);
+	fd = open(path, O_RDONLY | O_CLOEXEC);
+	if (fd < 0)
+		return -errno;
+	if (mem_read_at(fd, base_va, &eh, sizeof(eh)) != 0) {
+		rc = -EIO;
+		goto out;
+	}
+	if (eh.e_ident[0] != ELFMAG0 || eh.e_ident[1] != ELFMAG1 ||
+	    eh.e_ident[2] != ELFMAG2 || eh.e_ident[3] != ELFMAG3 ||
+	    eh.e_ident[EI_CLASS] != ELFCLASS64 || eh.e_machine != EM_AARCH64 ||
+	    !eh.e_phnum || eh.e_phnum > 64u || eh.e_phentsize != sizeof(Elf64_Phdr)) {
+		rc = -EINVAL;
+		goto out;
+	}
+	if (mem_read_at(fd, base_va + eh.e_phoff, ph, (size_t)eh.e_phnum * sizeof(ph[0])) != 0) {
+		rc = -EIO;
+		goto out;
+	}
+	for (i = 0; i < eh.e_phnum; i++) {
+		if (ph[i].p_type != PT_LOAD)
+			continue;
+		if (ph[i].p_vaddr < min_vaddr)
+			min_vaddr = ph[i].p_vaddr;
+	}
+	if (min_vaddr == ~0ULL || base_va < min_vaddr) {
+		rc = -EINVAL;
+		goto out;
+	}
+	bias = base_va - min_vaddr;
+	for (i = 0; i < eh.e_phnum; i++) {
+		if (ph[i].p_type == PT_LOAD && (ph[i].p_flags & PF_X) && ph[i].p_memsz) {
+			uint64_t start = bias + ph[i].p_vaddr;
+			uint64_t end = start + ph[i].p_memsz;
+			if (out->range_count < KTRACE_MAX_RANGES && end > start) {
+				out->ranges[out->range_count].start = start;
+				out->ranges[out->range_count].end = end;
+				out->range_count++;
+			}
+		} else if (ph[i].p_type == PT_DYNAMIC) {
+			dyn_va = bias + ph[i].p_vaddr;
+		}
+	}
+	out->base = bias;
+	rc = mem_elf_sections(fd, base_va, bias, &eh, sym_name, &out->sym_va);
+	if (rc != 0 && dyn_va)
+		rc = mem_elf_dynamic(fd, bias, dyn_va, sym_name, &out->sym_va);
+	if (rc != 0)
+		out->sym_va = 0;
+	out:
+	close(fd);
+	return rc;
 }

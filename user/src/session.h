@@ -16,6 +16,12 @@ struct kt_session {
 	uint64_t received;
 	uint64_t dropped;
 	uint64_t max_gap_ms;
+	uint64_t shard_start;
+	uint64_t shard_steps;
+	uint64_t shard_dropped;
+	uint32_t shard_mb;
+	uint32_t shard_count;
+	char shard_path[4096];
 	uint32_t flags;
 	int failed;
 };

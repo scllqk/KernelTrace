@@ -1,7 +1,7 @@
 import { ChevronDown, ChevronLeft, ChevronRight } from "lucide-react";
 import { useState } from "react";
 import { Confidence } from "../chrome/Confidence";
-import { hexCompact } from "../lib/format";
+import { asciiPreview, hexCompact } from "../lib/format";
 import type { MemAccess } from "../lib/types";
 import { SelectableAction } from "../workbench/SelectableAction";
 
@@ -67,6 +67,7 @@ function Access({ item, size, inspect }: { item: MemAccess; size?: number; inspe
 		<span className="flex flex-wrap justify-between gap-x-2 wrap-anywhere">
 			<span className="text-body">{hexCompact(item.addr)}{size && " – " + hexCompact(addr + BigInt(size) - 1n)}</span>
 			{!size && <span className="text-ink">{item.value === null ? "?" : hexCompact(item.value)}</span>}
+			{!size && item.kind === "snapshot" && (() => { const text = asciiPreview(item.value, item.size); return text && <span className="text-muted">"{text}"</span>; })()}
 		</span>
 	</SelectableAction>;
 }

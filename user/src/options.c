@@ -46,6 +46,11 @@ void kt_print_usage(const char *prog) {
 		"       lhs: x0..x30|sp|lr|pc|mem32[reg+off]|mem64[reg+off]|mem32[abs]; op: == != < <= > >=\n"
 		"  --cond-max <N>                           max condition hits/dumps (0 unlimited)\n"
 		"  --cond-stop                              stop when the condition matches (no --dump needed)\n"
+		"  --shard-mb <1..1024>                    roll output into new .ktr files after N MB\n"
+		"  --entry-extra <hex_off>                  extra entry point (up to 2 entries total, PID mode)\n"
+		"  --entry-extra-va <hex_va>                extra absolute entry VMA\n"
+		"  --entry-extra-sym <sym>                  extra entry symbol in so_name\n"
+		"  --mem-elf <hex_va>                       resolve --entry-sym in in-memory ELF header VA\n"
 		"  --dump <ptr_expr>:<len|str>[:max]        memory dump used on cond/bp/watch hits\n"
 		"  --launch-activity <pkg/act>              launch specific activity with --pkg --launch\n"
 		"  --launch-retries <N>                     launch attempts for --launch (1..10)\n"
@@ -653,6 +658,7 @@ int kt_parse_options(int argc, char **argv, struct kt_options *o) {
 		.buf_mb = 128,
 		.loop_limit = 500000,
 		.out_path = "trace.ktr",
+		.shard_mb = 0,
 		.include_syms = 1,
 		.watch_dump_bytes = 64,
 		.launch_retries = 1,
@@ -728,6 +734,11 @@ int kt_parse_options(int argc, char **argv, struct kt_options *o) {
 			if (o->entry_sym || !sym[0] || !strncmp(sym, "--", 2) || strlen(sym) > 250u)
 				return invalid(arg);
 			o->entry_sym = sym;
+		} else if (!strcmp(arg, "--mem-elf")) {
+			if (o->has_mem_elf || !number(argv[i++], 16, UINT64_MAX, &o->mem_elf, NULL) ||
+			    !o->mem_elf)
+				return invalid(arg);
+			o->has_mem_elf = 1;
 		} else if (!strcmp(arg, "--entry") || !strcmp(arg, "--entry-va")) {
 			if (o->has_entry || !number(argv[i++], 16, UINT64_MAX, &o->entry, NULL))
 				return invalid(arg);
@@ -752,6 +763,27 @@ int kt_parse_options(int argc, char **argv, struct kt_options *o) {
 				return invalid("--watch-dump");
 			o->watch_dump_bytes = (uint32_t)value;
 			o->watch_dump_set = 1;
+		} else if (!strcmp(arg, "--entry-extra") || !strcmp(arg, "--entry-extra-va")) {
+			struct kt_alt_spec *alt;
+			if (o->alt_entry_count >= KTRACE_MAX_ALT_ENTRIES)
+				return invalid(arg);
+			alt = &o->alt_entries[o->alt_entry_count];
+			memset(alt, 0, sizeof(*alt));
+			if (!number(argv[i++], 16, UINT64_MAX, &alt->value, NULL) || !alt->value)
+				return invalid(arg);
+			alt->kind = !strcmp(arg, "--entry-extra-va") ? 1 : 0;
+			o->alt_entry_count++;
+		} else if (!strcmp(arg, "--entry-extra-sym")) {
+			struct kt_alt_spec *alt;
+			const char *sym = argv[i++];
+			if (o->alt_entry_count >= KTRACE_MAX_ALT_ENTRIES ||
+			    !sym[0] || !strncmp(sym, "--", 2) || strlen(sym) > 250u)
+				return invalid(arg);
+			alt = &o->alt_entries[o->alt_entry_count];
+			memset(alt, 0, sizeof(*alt));
+			alt->kind = 2;
+			alt->sym = sym;
+			o->alt_entry_count++;
 		} else if (!strcmp(arg, "--cond")) {
 			if (o->cond_count >= KTRACE_MAX_COND_RULES ||
 			    !parse_cond_spec(argv[i++], &o->cond_specs[o->cond_count]))
@@ -782,6 +814,10 @@ int kt_parse_options(int argc, char **argv, struct kt_options *o) {
 				if (value < 8 || value > 512)
 					return invalid(arg);
 				o->buf_mb = (uint32_t)value;
+			} else if (!strcmp(arg, "--shard-mb")) {
+				if (value < 1 || value > 1024)
+					return invalid(arg);
+				o->shard_mb = (uint32_t)value;
 			} else if (!strcmp(arg, "--loop-limit")) {
 				o->loop_limit = (uint32_t)value;
 			} else if (!strcmp(arg, "--count")) {
@@ -848,6 +884,19 @@ int kt_parse_options(int argc, char **argv, struct kt_options *o) {
 			if (!o->pid || o->max_calls)
 				return invalid("--bp");
 		}
+	}
+	if (o->has_mem_elf) {
+		if (!o->pid || !o->entry_sym || o->has_entry ||
+		    (o->flags & (KTRACE_CFG_DEFERRED_MMAP | KTRACE_CFG_MODULE_MODE |
+		    KTRACE_CFG_ONCE | KTRACE_CFG_NO_FOLLOW)) || o->alt_entry_count)
+			return invalid("--mem-elf");
+	}
+	if (o->alt_entry_count) {
+		if (!o->pid || !(o->has_entry || o->entry_sym))
+			return invalid("--entry-extra");
+		if (o->flags & (KTRACE_CFG_DEFERRED_MMAP | KTRACE_CFG_MODULE_MODE | KTRACE_CFG_ONCE |
+		    KTRACE_CFG_NO_FOLLOW))
+			return invalid("--entry-extra");
 	}
 	if (o->cond_count && !o->dump_count &&
 	    !(o->flags & KTRACE_CFG_COND_STOP)) {

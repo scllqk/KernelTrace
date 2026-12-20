@@ -91,6 +91,7 @@ int kt_prepare(struct kt_session *session, const struct kt_options *o) {
 	cfg->bp_count = o->bp_count;
 	cfg->dump_count = 0;
 	cfg->ptr_chain_count = 0;
+	cfg->alt_entry_count = 0;
 	for (uint32_t i = 0; i < o->watch_count && i < KTRACE_MAX_WATCH_RULES; i++) {
 		cfg->watch_rules[i].va = o->watch_specs[i].va;
 		cfg->watch_rules[i].len = o->watch_specs[i].len;
@@ -117,7 +118,35 @@ int kt_prepare(struct kt_session *session, const struct kt_options *o) {
 		return 1;
 	}
 	strcpy(fhdr->module_name, name);
-	if (o->flags & KTRACE_CFG_DEFERRED_MMAP) {
+	if (o->has_mem_elf) {
+		struct kt_mem_elf_info minfo;
+
+		if (!sym_name) {
+			fprintf(stderr, "--mem-elf requires --entry-sym\n");
+			return 1;
+		}
+		if (kt_resolve_mem_elf_symbol(o->pid, o->mem_elf, sym_name, &minfo) != 0) {
+			fprintf(stderr, "resolve memory ELF symbol %s at 0x%llx failed\n",
+				sym_name, (unsigned long long)o->mem_elf);
+			return 1;
+		}
+		cfg->target_pid = o->pid;
+		cfg->module_base = o->mem_elf;
+		cfg->entry_pc = minfo.sym_va;
+		for (uint32_t i = 0; i < minfo.range_count; i++)
+			if (add_range(cfg, minfo.ranges[i].start, minfo.ranges[i].end))
+				goto invalid_range;
+		for (uint32_t i = 0; i < o->extra_count; i++)
+			if (add_range(cfg, o->extra_ranges[i].start, o->extra_ranges[i].end))
+				goto invalid_range;
+		fhdr->target_pid = o->pid;
+		fhdr->module_base = o->mem_elf;
+		fhdr->entry_pc = cfg->entry_pc;
+		fhdr->range_count = cfg->range_count;
+		for (uint32_t i = 0; i < cfg->range_count; i++)
+			fhdr->ranges[i] = cfg->ranges[i];
+		kt_capture_proc_maps(o->pid, &session->maps);
+	} else if (o->flags & KTRACE_CFG_DEFERRED_MMAP) {
 		uint64_t page_size = host_page_size();
 		if (o->pkg) {
 			rc = kt_resolve_pkg_uid(o->pkg, &target_uid);
@@ -193,6 +222,16 @@ int kt_prepare(struct kt_session *session, const struct kt_options *o) {
 	} else {
 		struct kt_module_maps maps;
 		rc = kt_resolve_module_maps(o->pid, o->so_name, &maps);
+		if (rc != 0 && o->absolute && o->entry) {
+			struct ktrace_va_range vma;
+			if (kt_resolve_va_vma(o->pid, o->entry, &vma) == 0) {
+				memset(&maps, 0, sizeof(maps));
+				maps.base_addr = vma.start;
+				maps.range_count = 1;
+				maps.exec_ranges[0] = vma;
+				rc = 0;
+			}
+		}
 		if (rc != 0) {
 			fprintf(stderr, "resolve_module_maps(%d, %s) failed: %d\n", o->pid, o->so_name, rc);
 			return 1;
@@ -222,6 +261,39 @@ int kt_prepare(struct kt_session *session, const struct kt_options *o) {
 		for (uint32_t i = 0; i < o->extra_count; i++)
 			if (add_range(cfg, o->extra_ranges[i].start, o->extra_ranges[i].end))
 				goto invalid_range;
+
+		for (uint32_t i = 0; i < o->alt_entry_count && i < KTRACE_MAX_ALT_ENTRIES; i++) {
+			const struct kt_alt_spec *alt = &o->alt_entries[i];
+			uint64_t ava = 0;
+
+			if (alt->kind == 1)
+				ava = alt->value;
+			else if (alt->kind == 0) {
+				if (alt->value > UINT64_MAX - maps.base_addr)
+					goto invalid_range;
+				ava = maps.base_addr + alt->value;
+			} else {
+				uint64_t alt_sym = 0;
+				if (kt_resolve_pid_so_symbol(o->pid, o->so_name, alt->sym, &alt_sym) != 0) {
+					fprintf(stderr, "resolve extra entry symbol %s in %s failed\n",
+						alt->sym, o->so_name);
+					return 1;
+				}
+				if (alt_sym > UINT64_MAX - maps.base_addr)
+					goto invalid_range;
+				ava = maps.base_addr + alt_sym;
+			}
+			if (!ava)
+				goto invalid_range;
+			cfg->alt_entry_pc[i] = ava;
+			if (!range_contains(cfg, ava)) {
+				struct ktrace_va_range vma;
+				if (kt_resolve_va_vma(o->pid, ava, &vma) != 0 ||
+				    add_range(cfg, vma.start, vma.end))
+					goto invalid_range;
+			}
+		}
+		cfg->alt_entry_count = o->alt_entry_count;
 
 		if (cfg->entry_pc) {
 			uint64_t target_va = 0;

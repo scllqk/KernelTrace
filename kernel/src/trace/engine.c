@@ -129,6 +129,7 @@ static struct kt_thread_slot *acquire_thread_slot(int32_t tid) {
 			claimed->watch_resume = 0;
 			claimed->watch_rearm = 0;
 			claimed->bp_resume = 0;
+			claimed->entry_rearm = 0;
 			claimed->history.has_prev_regs = 0;
 			claimed->history.vec_state = KT_VEC_UNINIT;
 			claimed->history.prev_insn = 0;
@@ -159,6 +160,7 @@ static void release_thread_slot(struct kt_thread_slot *slot) {
 	slot->watch_resume = 0;
 	slot->watch_rearm = 0;
 	slot->bp_resume = 0;
+	slot->entry_rearm = 0;
 	snap_reset(&slot->snap);
 	__atomic_store_n(&slot->state, KT_THR_FREE, __ATOMIC_RELEASE);
 }
@@ -338,6 +340,38 @@ static int target_bp_only_mode(const struct kt_trace_target *target,
 	return target && cfg && !target->entry_pc && cfg->bp_count && !cfg->watch_count;
 }
 
+static int match_entry_pc(const struct kt_trace_target *target,
+	const struct ktrace_config_req *cfg, uint64_t pc) {
+	uint32_t i;
+
+	if (target->entry_pc && pc == target->entry_pc)
+		return 1;
+	for (i = 0; i < cfg->alt_entry_count && i < KTRACE_MAX_ALT_ENTRIES; i++)
+		if (cfg->alt_entry_pc[i] && pc == cfg->alt_entry_pc[i])
+			return 1;
+	return 0;
+}
+
+static void arm_multi_entries_current(const struct ktrace_config_req *cfg,
+	const struct kt_trace_target *target) {
+	if (!cfg || !target || !target->entry_pc)
+		return;
+	hwbp_clear_current(KT_HWBP_SLOT_ATOMIC_A);
+	hwbp_clear_current(KT_HWBP_SLOT_ATOMIC_B);
+	hwbp_set_current(KT_HWBP_SLOT_ATOMIC_A, target->entry_pc);
+	if (cfg->alt_entry_count > 0 && cfg->alt_entry_pc[0])
+		hwbp_set_current(KT_HWBP_SLOT_ATOMIC_B, cfg->alt_entry_pc[0]);
+}
+
+static void clear_entry_points_current(const struct ktrace_config_req *cfg) {
+	if (cfg && cfg->alt_entry_count) {
+		hwbp_clear_current(KT_HWBP_SLOT_ATOMIC_A);
+		hwbp_clear_current(KT_HWBP_SLOT_ATOMIC_B);
+	} else {
+		hwbp_clear_current(KT_HWBP_SLOT_MAIN);
+	}
+}
+
 static int trigger_after_record(struct kt_thread_slot *slot, struct pt_regs *regs,
 	const struct kt_trace_target *target, const struct ktrace_config_req *cfg) {
 	uint32_t i;
@@ -393,7 +427,8 @@ static uint32_t count_active_threads(void) {
 
 static void finish_or_rearm_thread(struct task_struct *task, struct pt_regs *regs,
 	struct kt_thread_slot *slot, uint64_t entry_pc, enum ktrace_stop_reason reason) {
-	uint32_t limit = call_limit(session_config());
+	const struct ktrace_config_req *cfg = session_config();
+	uint32_t limit = call_limit(cfg);
 
 	disarm_current_thread(task, regs, slot);
 	if (session_draining()) {
@@ -410,8 +445,14 @@ static void finish_or_rearm_thread(struct task_struct *task, struct pt_regs *reg
 		if (__atomic_load_n(&g_entry_claimed, __ATOMIC_ACQUIRE) >= limit)
 			return;
 	}
-	if (entry_pc)
+	if (cfg->alt_entry_count) {
+		const struct kt_trace_target *target = session_target(kapi_task_tgid(task));
+
+		if (target && target->entry_pc && session_running())
+			arm_multi_entries_current(cfg, target);
+	} else if (entry_pc) {
 		hwbp_set_current(KT_HWBP_SLOT_MAIN, entry_pc);
+	}
 }
 
 static void emit_skip_exit_snap(struct kt_thread_slot *slot,
@@ -518,7 +559,7 @@ static void arm_after_record(struct task_struct *task, struct pt_regs *regs,
 		}
 	}
 
-	if (arm64_is_load_exclusive(insn)) {
+	if (!cfg->alt_entry_count && arm64_is_load_exclusive(insn)) {
 		uint64_t exit_a = 0;
 		uint64_t exit_b = 0;
 		if (arm64_scan_atomic_exits(regs->pc, &exit_a, &exit_b) == 0 &&
@@ -727,6 +768,11 @@ int engine_single_step(struct pt_regs *regs) {
 		__atomic_store_n(&slot->watch_rearm, 0, __ATOMIC_RELEASE);
 		arm_watchpoints_current(cfg);
 	}
+	if (__atomic_load_n(&slot->entry_rearm, __ATOMIC_ACQUIRE)) {
+		__atomic_store_n(&slot->entry_rearm, 0, __ATOMIC_RELEASE);
+		if (cfg->alt_entry_count)
+			arm_multi_entries_current(cfg, target);
+	}
 
 	if (st == KT_THR_CALL_REARM) {
 		if (regs->pc == slot->return_va && regs->sp >= slot->return_sp) {
@@ -928,7 +974,7 @@ int engine_breakpoint(struct pt_regs *regs) {
 	cfg = session_config();
 
 	if (!session_running()) {
-		if (slot || (target->entry_pc && pc == target->entry_pc) ||
+		if (slot || match_entry_pc(target, cfg, pc) ||
 		    (cfg && !target->entry_pc && (cfg->bp_count || cfg->watch_count))) {
 			disarm_current_thread(task, regs, slot);
 			return 1;
@@ -994,14 +1040,19 @@ int engine_breakpoint(struct pt_regs *regs) {
 		}
 	}
 
-	if (target->entry_pc && pc == target->entry_pc) {
+	if (match_entry_pc(target, cfg, pc)) {
 		uint32_t limit = call_limit(cfg);
 
-		if (session_draining() || !claim_entry_call(limit)) {
-			hwbp_clear_current(KT_HWBP_SLOT_MAIN);
+		if (slot) {
+			clear_entry_points_current(cfg);
+			slot->entry_rearm = 1;
 			return 1;
 		}
-		hwbp_clear_current(KT_HWBP_SLOT_MAIN);
+		if (session_draining() || !claim_entry_call(limit)) {
+			clear_entry_points_current(cfg);
+			return 1;
+		}
+		clear_entry_points_current(cfg);
 		slot = acquire_thread_slot(tid);
 		if (!slot) {
 			if (limit)
@@ -1031,6 +1082,8 @@ int engine_breakpoint(struct pt_regs *regs) {
 			if (rc == KT_REC_HIGH_WATER)
 				queue_backpressure(slot, slot->history.last_cpu);
 			arm_after_record(task, regs, slot, cfg, insn, 1, rc >= 0);
+			if (cfg->alt_entry_count)
+				__atomic_store_n(&slot->entry_rearm, 1, __ATOMIC_RELEASE);
 			if (cfg->watch_count)
 				arm_watchpoints_current(cfg);
 		}
@@ -1199,6 +1252,8 @@ void engine_on_schedule(void) {
 			if (slot->atomic_exit_b)
 				hwbp_set_current(KT_HWBP_SLOT_ATOMIC_B, slot->atomic_exit_b);
 		}
+		if (cfg->alt_entry_count && target->entry_pc)
+			arm_multi_entries_current(cfg, target);
 		if (cfg->watch_count &&
 		    !__atomic_load_n(&slot->watch_resume, __ATOMIC_ACQUIRE))
 			arm_watchpoints_current(cfg);
@@ -1223,6 +1278,10 @@ void engine_on_schedule(void) {
 		uint32_t limit = call_limit(cfg);
 		if (limit && __atomic_load_n(&g_entry_claimed, __ATOMIC_ACQUIRE) >= limit)
 			return;
+	}
+	if (cfg->alt_entry_count && target->entry_pc) {
+		arm_multi_entries_current(cfg, target);
+		return;
 	}
 
 	engine_arm_current(target->entry_pc, tid);
@@ -1250,8 +1309,12 @@ static void arm_all_cb(void *info) {
 			return;
 		}
 	}
-	if (target->entry_pc)
-		hwbp_set_current(KT_HWBP_SLOT_MAIN, target->entry_pc);
+	if (target->entry_pc) {
+		if (cfg->alt_entry_count)
+			arm_multi_entries_current(cfg, target);
+		else
+			hwbp_set_current(KT_HWBP_SLOT_MAIN, target->entry_pc);
+	}
 }
 
 void engine_arm_all(void) {
@@ -1299,6 +1362,11 @@ void engine_arm_current(uint64_t entry_pc, int32_t tid) {
 
 	if (cfg->watch_count && !entry_pc) {
 		arm_watchpoints_current(cfg);
+		return;
+	}
+	if (cfg->alt_entry_count) {
+		if (entry_pc)
+			hwbp_set_current(KT_HWBP_SLOT_ATOMIC_A, entry_pc);
 		return;
 	}
 	if (entry_pc)

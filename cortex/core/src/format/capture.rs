@@ -79,7 +79,7 @@ impl KtrTrailer {
 					|| stats.record_errors != 0
 					|| stats.loop_breaks != 0
 					|| matches!(stats.stop_reason, 4 | 6);
-				if flags & STATUS != 0 && matches!(stats.stop_reason, 1 | 2 | 3 | 5) {
+				if flags & STATUS != 0 && matches!(stats.stop_reason, 1 | 2 | 3 | 5 | 7 | 8 | 9) {
 					capture.integrity = Integrity::Complete;
 				}
 				capture.accounting = Some(stats);

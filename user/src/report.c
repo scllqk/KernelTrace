@@ -21,6 +21,8 @@ static const char *reason_name(uint32_t reason) {
 		return "breakpoint";
 	case KTRACE_STOP_CONDITION:
 		return "condition";
+	case KTRACE_STOP_SHARD:
+		return "shard";
 	default:
 		return "unknown";
 	}
@@ -182,11 +184,17 @@ int kt_finish(struct kt_session *s, const struct kt_options *o) {
 	kt_maps_async_join(&s->maps_bg, &s->maps);
 	if (s->failed)
 		meta.result_flags |= KT_RESULT_PARTIAL;
-	rc = kt_output_finish(&s->output, &s->header, &meta, &s->maps, o->include_syms,
-		s->received, &stats);
+	{
+		uint64_t final_received = s->shard_mb ? s->received - s->shard_start : s->received;
+
+		if (s->shard_mb)
+			meta.produced_bytes = final_received;
+		rc = kt_output_finish(&s->output, &s->header, &meta, &s->maps, o->include_syms,
+			final_received, &stats);
+	}
 	kt_maps_buf_free(&s->maps);
 	printf("%s: bytes=%llu ", rc || s->failed ? "incomplete" : "stopped",
-		(unsigned long long)meta.written_bytes);
+		(unsigned long long)(s->shard_mb ? s->received : meta.written_bytes));
 	if (meta.result_flags & KT_RESULT_STATUS) {
 		printf("steps=%llu ", (unsigned long long)meta.total_steps);
 		print_drops(meta.dropped_records, meta.dropped_snap);
@@ -203,6 +211,8 @@ int kt_finish(struct kt_session *s, const struct kt_options *o) {
 		(unsigned long long)s->received);
 	if (meta.result_flags & KT_RESULT_STATUS)
 		print_accounting(&st, s->cfg.cfg_flags, 1, rc || s->failed);
+	if (s->shard_mb)
+		printf(" shards=%u", s->shard_count + 1u);
 	if (s->flags & KT_RESULT_DURATION)
 		printf(" stop=duration");
 	if (s->flags & KT_RESULT_SIGNAL)

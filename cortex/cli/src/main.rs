@@ -81,6 +81,11 @@ fn run(cmd: Command, prog: &str) -> Result<(), String> {
 			start,
 			limit,
 			full_regs,
+			pc,
+			reg,
+			mem,
+			min_depth,
+			max_depth,
 			out,
 		} => {
 			let mut ktr = KtrFile::open(&input).map_err(|e| e.to_string())?;
@@ -95,11 +100,31 @@ fn run(cmd: Command, prog: &str) -> Result<(), String> {
 				..DecodeOptions::default()
 			};
 			let count = output(&input, out.as_deref(), |mut writer| {
+				let mut count = 0u64;
 				stream_decode(&ktr, &opts, |step| {
+					if let Some((lo, hi)) = pc && (step.pc < lo || step.pc > hi) {
+						return Ok(true);
+					}
+					if let Some((r, value)) = reg && step.regs.get(r).copied() != Some(value) {
+						return Ok(true);
+					}
+					if let Some(kind) = mem {
+						let ok = step.mem.iter().any(|m| match kind {
+							1 => m.kind == cortex_core::model::AccessKind::Read,
+							2 => m.kind == cortex_core::model::AccessKind::Write,
+							_ => m.kind == cortex_core::model::AccessKind::Snapshot,
+						});
+						if !ok { return Ok(true); }
+					}
+					if min_depth.is_some_and(|d| step.depth < d) || max_depth.is_some_and(|d| step.depth > d) {
+						return Ok(true);
+					}
 					render_step(&mut writer, &step, full_regs)?;
+					count += 1;
 					Ok(true)
 				})
-				.map_err(|e| e.to_string())
+				.map_err(|e| e.to_string())?;
+				Ok(count)
 			})?;
 			if out.is_some() {
 				eprintln!("decoded {count} steps");

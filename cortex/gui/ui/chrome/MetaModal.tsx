@@ -8,7 +8,7 @@ export function MetaModal({ session, archiveVersion, onClose }: { session: Trace
 	const { capture } = session;
 	const { status, config, dropped, dropDetail } = recordingInfo(session);
 	const stats = capture?.accounting;
-	const reason = ["Unknown", "Requested stop", "Return", "Step limit", "Loop limit", "Range exit", "Error"];
+	const reason = ["Unknown", "Requested stop", "Return", "Step limit", "Loop limit", "Range exit", "Error", "Breakpoint", "Condition", "Shard"];
 	const number = (v?: number | null) => v?.toLocaleString() ?? "Unknown";
 	return <SurfaceDialog label="Trace metadata" className="metadata-dialog" onDismiss={onClose}>
 		<DialogHeader title="Trace metadata" icon={<FileBox size={21} />} onClose={onClose} />

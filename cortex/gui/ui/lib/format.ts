@@ -41,6 +41,18 @@ export function byteAscii(value: number): string {
 	return value >= 0x20 && value <= 0x7e ? String.fromCharCode(value) : ".";
 }
 
+export function asciiPreview(value: HexWord | null, size: number): string | null {
+	if (value === null || size < 1 || size > 8) return null;
+	let n = BigInt(value);
+	let out = "";
+	for (let i = 0; i < size; i++) {
+		const b = Number((n >> BigInt(i * 8)) & 0xffn);
+		if (b < 0x20 || b > 0x7e) return null;
+		out += String.fromCharCode(b);
+	}
+	return out;
+}
+
 export function formatBytes(bytes: number): string {
 	if (bytes < 1024) {
 		return `${bytes} B`;

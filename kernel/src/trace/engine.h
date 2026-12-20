@@ -59,7 +59,7 @@ struct kt_thread_slot {
 	uint8_t watch_resume;
 	uint8_t watch_rearm;
 	uint8_t bp_resume;
-	uint8_t pad0;
+	uint8_t entry_rearm;
 	struct kt_reg_history history;
 	struct kt_snap_state snap;
 };

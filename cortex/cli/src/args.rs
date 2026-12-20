@@ -15,6 +15,11 @@ pub enum Command {
 		start: u64,
 		limit: Option<u64>,
 		full_regs: bool,
+		pc: Option<(u64, u64)>,
+		reg: Option<(usize, u64)>,
+		mem: Option<u8>,
+		min_depth: Option<u16>,
+		max_depth: Option<u16>,
 		out: Option<PathBuf>,
 	},
 	Calls {
@@ -67,6 +72,25 @@ fn parse_u64(val: &str, flag: &str) -> Result<u64, String> {
 		.map_err(|_| format!("invalid integer for {flag}: {val}"))
 }
 
+fn parse_num(val: &str, flag: &str) -> Result<u64, String> {
+	let text = val.strip_prefix("0x").or_else(|| val.strip_prefix("0X")).unwrap_or(val);
+	u64::from_str_radix(text, if val.starts_with("0x") || val.starts_with("0X") { 16 } else { 10 })
+		.map_err(|_| format!("invalid integer for {flag}: {val}"))
+}
+
+fn parse_reg(val: &str, flag: &str) -> Result<usize, String> {
+	let lower = val.to_ascii_lowercase();
+	let idx = match lower.as_str() {
+		"fp" => 29,
+		"lr" => 30,
+		"sp" => 31,
+		"nzcv" => 32,
+		name => name.strip_prefix('x').and_then(|n| n.parse::<usize>().ok()).filter(|&n| n <= 30)
+			.ok_or_else(|| format!("invalid register for {flag}: {val}"))?,
+	};
+	Ok(idx)
+}
+
 fn parse_info(args: &[String]) -> Result<Command, String> {
 	let mut input: Option<PathBuf> = None;
 	let mut show_maps = false;
@@ -107,6 +131,12 @@ fn parse_decode(args: &[String]) -> Result<Command, String> {
 	let mut start = 0u64;
 	let mut limit: Option<u64> = None;
 	let mut full_regs = false;
+	let mut pc: Option<(u64, u64)> = None;
+	let mut reg: Option<usize> = None;
+	let mut equals: Option<u64> = None;
+	let mut mem: Option<u8> = None;
+	let mut min_depth: Option<u16> = None;
+	let mut max_depth: Option<u16> = None;
 	let mut out: Option<PathBuf> = None;
 	let mut i = 0;
 
@@ -120,6 +150,30 @@ fn parse_decode(args: &[String]) -> Result<Command, String> {
 			"--start" => start = parse_u64(next_val(args, &mut i, "--start")?, "--start")?,
 			"--limit" => limit = Some(parse_u64(next_val(args, &mut i, "--limit")?, "--limit")?),
 			"--full-regs" => full_regs = true,
+			"--pc" => {
+				let value = next_val(args, &mut i, "--pc")?;
+				if let Some((a, b)) = value.split_once('-') {
+					let lo = parse_num(a, "--pc")?;
+					let hi = parse_num(b, "--pc")?;
+					if lo > hi { return Err("--pc range start must not exceed end".into()); }
+					pc = Some((lo, hi));
+				} else {
+					let v = parse_num(value, "--pc")?;
+					pc = Some((v, v));
+				}
+			}
+			"--reg" => reg = Some(parse_reg(next_val(args, &mut i, "--reg")?, "--reg")?),
+			"--equals" => equals = Some(parse_num(next_val(args, &mut i, "--equals")?, "--equals")?),
+			"--mem" => {
+				mem = Some(match next_val(args, &mut i, "--mem")? {
+					"read" => 1,
+					"write" => 2,
+					"snapshot" => 4,
+					other => return Err(format!("invalid --mem filter: {other}")),
+				});
+			}
+			"--min-depth" => min_depth = Some(parse_u32(next_val(args, &mut i, "--min-depth")?, "--min-depth")?.min(u16::MAX as u32) as u16),
+			"--max-depth" => max_depth = Some(parse_u32(next_val(args, &mut i, "--max-depth")?, "--max-depth")?.min(u16::MAX as u32) as u16),
 			"--out" | "-o" => out = Some(PathBuf::from(next_val(args, &mut i, "--out")?)),
 			flag if flag.starts_with('-') => return Err(format!("unknown option: {flag}")),
 			path => {
@@ -132,6 +186,12 @@ fn parse_decode(args: &[String]) -> Result<Command, String> {
 		i += 1;
 	}
 
+	if equals.is_some() && reg.is_none() {
+		return Err("--equals requires --reg".into());
+	}
+	if let (Some(lo), Some(hi)) = (min_depth, max_depth) {
+		if lo > hi { return Err("--min-depth must not exceed --max-depth".into()); }
+	}
 	let input = input.ok_or_else(|| "missing <input.ktr>".to_string())?;
 	Ok(Command::Decode {
 		input,
@@ -141,6 +201,11 @@ fn parse_decode(args: &[String]) -> Result<Command, String> {
 		start,
 		limit,
 		full_regs,
+		pc,
+		reg: reg.map(|r| (r, equals.unwrap_or(0))),
+		mem,
+		min_depth,
+		max_depth,
 		out,
 	})
 }
@@ -234,7 +299,8 @@ pub fn print_usage(prog: &str) {
 		"Usage:\n  \
 		{prog} info <input.ktr> [--maps] [--syms] [--json]\n  \
 		{prog} decode <input.ktr> [--tid <tid>] [--inv <id>] [--start <N>] [--limit <N>]\n        \
-		[--so <main.so>] [--full-regs] [--out <file.txt>]\n  \
+		[--so <main.so>] [--full-regs] [--pc <start[-end]>] [--reg <X0|SP|LR|FP|NZCV> --equals <N>]\n        \
+		[--mem read|write|snapshot] [--min-depth <N>] [--max-depth <N>] [--out <file.txt>]\n  \
 		{prog} calls <input.ktr> [--tid <tid>] [--inv <id>] [--limit <N>] [--so <main.so>]\n        \
 		[--max-depth <N>] [--json | --dot] [--out <file>]\n  \
 		{prog} split <input.ktr> [--out-dir <dir>] [--limit <N>]\n\n  \

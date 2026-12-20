@@ -117,7 +117,7 @@ pub fn render_info<W: Write>(
 			writeln!(w, "  snap_read_errors: {errors}")?;
 		}
 		if let Some(a) = &capture.accounting {
-			let reason = ["unknown", "request", "return", "step-limit", "loop-limit", "range-exit", "error"];
+			let reason = ["unknown", "request", "return", "step-limit", "loop-limit", "range-exit", "error", "breakpoint", "condition", "shard"];
 			writeln!(w, "  stop:       {}", reason.get(a.stop_reason as usize).unwrap_or(&"unknown"))?;
 			writeln!(w, "  produced:   {}", a.produced_bytes)?;
 			writeln!(w, "  failures:   slots={} records={} loops={}", a.slot_failures, a.record_errors, a.loop_breaks)?;
@@ -165,6 +165,23 @@ pub fn render_info<W: Write>(
 	Ok(())
 }
 
+fn ascii_preview(value: u64, size: u8) -> Option<String> {
+	let n = usize::from(size);
+	if !(1..=8).contains(&n) {
+		return None;
+	}
+	let bytes = value.to_le_bytes();
+	let mut out = String::with_capacity(n);
+	for &b in &bytes[..n] {
+		if (0x20..=0x7e).contains(&b) {
+			out.push(char::from(b));
+		} else {
+			return None;
+		}
+	}
+	Some(out)
+}
+
 pub fn render_step<W: Write>(w: &mut W, s: &TraceStep, full_regs: bool) -> io::Result<()> {
 	let disasm = if s.operands.is_empty() {
 		s.mnemonic.clone()
@@ -202,7 +219,12 @@ pub fn render_step<W: Write>(w: &mut W, s: &TraceStep, full_regs: bool) -> io::R
 		};
 		write!(w, " ; {op}{}[{:#x}]=", m.size, m.addr)?;
 		match m.value {
-			Some(value) => write!(w, "{value:#x}")?,
+			Some(value) => {
+				write!(w, "{value:#x}")?;
+				if let Some(text) = ascii_preview(value, m.size) {
+					write!(w, " \"{text}\"")?;
+				}
+			}
 			None => write!(w, "?")?,
 		}
 		write!(w, " ({:?})", m.confidence())?;

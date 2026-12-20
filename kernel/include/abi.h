@@ -9,12 +9,13 @@
 
 #define KTRACE_MAGIC 0x4B545243u
 #define KTRACE_ABI_MAJOR 2u
-#define KTRACE_ABI_MINOR 8u
+#define KTRACE_ABI_MINOR 9u
 #define KTRACE_ABI_REQUEST_MINOR 3u
 #define KTRACE_ABI_SNAP_STATS_MINOR 4u
 #define KTRACE_ABI_VEC_STATS_MINOR 5u
 #define KTRACE_ABI_TRIGGER_STATS_MINOR 7u
 #define KTRACE_ABI_HW_CAPS_MINOR 8u
+#define KTRACE_ABI_ALT_ENTRY_MINOR 9u
 #define KTRACE_PRCTL_RPC 0x54524301u
 
 #define KTRACE_MAX_RANGES 16u
@@ -25,6 +26,7 @@
 #define KTRACE_MAX_COND_RULES 4u
 #define KTRACE_MAX_BREAKPOINTS 8u
 #define KTRACE_MAX_WATCH_RULES 4u
+#define KTRACE_MAX_ALT_ENTRIES 2u
 #define KTRACE_MAX_PTR_CHAINS 16u
 #define KTRACE_PTR_MAX_DEPTH 3u
 
@@ -249,6 +251,9 @@ struct ktrace_config_req {
 	struct ktrace_breakpoint bp_rules[KTRACE_MAX_BREAKPOINTS];
 	struct ktrace_cond_rule cond_rules[KTRACE_MAX_COND_RULES];
 	struct ktrace_snap_rule dump_rules[KTRACE_MAX_DUMP_RULES];
+	uint32_t alt_entry_count;
+	uint32_t reserved1;
+	uint64_t alt_entry_pc[KTRACE_MAX_ALT_ENTRIES];
 };
 
 struct ktrace_drain_req {
@@ -274,6 +279,7 @@ enum ktrace_stop_reason {
 	KTRACE_STOP_ERROR,
 	KTRACE_STOP_BREAKPOINT,
 	KTRACE_STOP_CONDITION,
+	KTRACE_STOP_SHARD,
 };
 
 struct ktrace_status_rsp {

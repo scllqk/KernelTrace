@@ -58,6 +58,13 @@ struct kt_watch_spec {
 	uint32_t type;
 };
 
+struct kt_alt_spec {
+	uint64_t value;
+	const char *sym;
+	uint8_t kind;
+	uint8_t pad[7];
+};
+
 struct kt_options {
 	const char *pkg;
 	const char *so_name;
@@ -69,12 +76,15 @@ struct kt_options {
 	uint32_t uid;
 	uint32_t flags;
 	uint32_t buf_mb;
+	uint32_t shard_mb;
 	uint32_t loop_limit;
 	uint32_t max_calls;
 	uint32_t snap_cap;
 	uint64_t duration_ms;
 	uint64_t max_steps;
 	uint64_t entry;
+	uint64_t mem_elf;
+	int has_mem_elf;
 	int absolute;
 	int has_entry;
 	int auto_launch;
@@ -96,6 +106,8 @@ struct kt_options {
 	struct kt_watch_spec watch_specs[KTRACE_MAX_WATCH_RULES];
 	uint32_t bp_count;
 	struct kt_bp_spec bp_specs[KTRACE_MAX_BREAKPOINTS];
+	uint32_t alt_entry_count;
+	struct kt_alt_spec alt_entries[KTRACE_MAX_ALT_ENTRIES];
 };
 
 void kt_print_usage(const char *prog);

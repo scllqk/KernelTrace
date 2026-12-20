@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <sys/resource.h>
 #include <time.h>
+#include <string.h>
 #include <unistd.h>
 
 static volatile sig_atomic_t stop_signal;
@@ -39,9 +40,11 @@ static void print_start(const struct kt_session *s, const struct kt_options *o) 
 			printf(" watch%u=0x%llx/%u/%u", i,
 				(unsigned long long)o->watch_specs[i].va,
 				o->watch_specs[i].len, o->watch_specs[i].type);
-		printf(" lossless=%d buf=%uMB -> %s\n",
+		printf(" lossless=%d buf=%uMB -> %s%s\n",
 			!(o->flags & KTRACE_CFG_NO_LOSSLESS),
-			s->output.writer.chunk_count * KT_CHUNK_MB, o->out_path);
+			s->output.writer.chunk_count * KT_CHUNK_MB,
+			s->shard_mb ? s->shard_path : o->out_path,
+			s->shard_mb ? " (sharded)" : "");
 		fflush(stdout);
 		return;
 	}
@@ -54,9 +57,11 @@ static void print_start(const struct kt_session *s, const struct kt_options *o) 
 			printf(" bp%u=0x%llx%s", i,
 				(unsigned long long)o->bp_specs[i].value,
 				(o->bp_specs[i].flags & KTRACE_BP_FLAG_ABS) ? "/abs" : "");
-		printf(" lossless=%d buf=%uMB -> %s\n",
+		printf(" lossless=%d buf=%uMB -> %s%s\n",
 			!(o->flags & KTRACE_CFG_NO_LOSSLESS),
-			s->output.writer.chunk_count * KT_CHUNK_MB, o->out_path);
+			s->output.writer.chunk_count * KT_CHUNK_MB,
+			s->shard_mb ? s->shard_path : o->out_path,
+			s->shard_mb ? " (sharded)" : "");
 		fflush(stdout);
 		return;
 	}
@@ -70,11 +75,13 @@ static void print_start(const struct kt_session *s, const struct kt_options *o) 
 		printf("tracing pid=%d module=%s base=0x%llx ", o->pid, o->so_name,
 			(unsigned long long)s->header.module_base);
 	}
-	printf("ranges=%u entry=0x%llx once=%d count=%u lossless=%d buf=%uMB -> %s\n", cfg->range_count,
+	printf("ranges=%u entry=0x%llx once=%d count=%u lossless=%d buf=%uMB -> %s%s\n", cfg->range_count,
 		(unsigned long long)cfg->entry_pc, !!(o->flags & KTRACE_CFG_ONCE),
 		cfg->max_calls ? cfg->max_calls : ((o->flags & KTRACE_CFG_ONCE) ? 1u : 0u),
 		!(o->flags & KTRACE_CFG_NO_LOSSLESS),
-		s->output.writer.chunk_count * KT_CHUNK_MB, o->out_path);
+		s->output.writer.chunk_count * KT_CHUNK_MB,
+		s->shard_mb ? s->shard_path : o->out_path,
+		s->shard_mb ? " (sharded)" : "");
 	fflush(stdout);
 }
 
@@ -90,6 +97,69 @@ static int poll_status(struct kt_session *s, int *running) {
 		kt_attached(s, &st, 0);
 	*running = st.running;
 	return 0;
+}
+
+static int make_shard_path(const char *base, uint32_t index, char *out, size_t size) {
+	const char *slash;
+	const char *dot;
+	int n;
+
+	if (index <= 1) {
+		n = snprintf(out, size, "%s", base);
+		return n < 0 || (size_t)n >= size ? -ENAMETOOLONG : 0;
+	}
+	slash = strrchr(base, '/');
+	dot = strrchr(base, '.');
+	if (dot && (!slash || dot > slash))
+		n = snprintf(out, size, "%.*s.p%04u%s", (int)(dot - base), base, index, dot);
+	else
+		n = snprintf(out, size, "%s.p%04u", base, index);
+	return n < 0 || (size_t)n >= size ? -ENAMETOOLONG : 0;
+}
+
+static int rotate_shard(struct kt_session *s, const struct kt_options *o) {
+	struct ktrace_status_rsp st;
+	struct kt_trailer_stats stats;
+	struct kt_trailer_meta meta;
+	uint64_t shard_bytes = s->received - s->shard_start;
+	int have;
+	int rc;
+
+	if (!shard_bytes)
+		return 0;
+	kt_maps_async_join(&s->maps_bg, &s->maps);
+	if (!s->maps.data && s->header.target_pid > 0)
+		kt_capture_proc_maps(s->header.target_pid, &s->maps);
+	memset(&meta, 0, sizeof(meta));
+	meta.cntfrq = kt_read_cntfrq();
+	meta.cfg_flags = s->cfg.cfg_flags;
+	meta.result_flags = s->flags | KT_RESULT_STATUS | KT_RESULT_ACCOUNTING;
+	have = kt_client_status(&st) == 0;
+	if (have) {
+		meta.total_steps = st.total_steps >= s->shard_steps ? st.total_steps - s->shard_steps : 0;
+		meta.dropped_records = st.dropped_records >= s->shard_dropped ? st.dropped_records - s->shard_dropped : 0;
+		meta.dropped_snap = st.dropped_snap;
+		meta.atomic_skips = st.atomic_skips;
+		meta.ext_skips = st.ext_skips;
+	}
+	meta.produced_bytes = shard_bytes;
+	meta.stop_reason = KTRACE_STOP_SHARD;
+	rc = kt_output_finish(&s->output, &s->header, &meta, &s->maps, o->include_syms,
+		shard_bytes, &stats);
+	if (rc)
+		return rc;
+	s->shard_count++;
+	printf("shard %u: bytes=%llu -> %s\n", s->shard_count,
+		(unsigned long long)shard_bytes, s->shard_path);
+	fflush(stdout);
+	if (have) {
+		s->shard_steps = st.total_steps;
+		s->shard_dropped = st.dropped_records;
+	}
+	s->shard_start = s->received;
+	if (make_shard_path(o->out_path, s->shard_count + 1, s->shard_path, sizeof(s->shard_path)))
+		return -ENAMETOOLONG;
+	return kt_output_open(&s->output, s->shard_path, &s->header, o->buf_mb);
 }
 
 static void boost_consumer_sched(void) {
@@ -192,6 +262,13 @@ static void consume(struct kt_session *s, const struct kt_options *o) {
 		if (filled >= KT_CHUNK_BYTES - 1024u * 1024u || (filled && idle == 25)) {
 			kt_writer_commit(writer, idx, filled);
 			filled = 0;
+			if (!stopped && s->shard_mb &&
+			    s->received - s->shard_start >= (uint64_t)s->shard_mb * 1024u * 1024u) {
+				if (rotate_shard(s, o)) {
+					s->failed = 1;
+					break;
+				}
+			}
 			buf = kt_writer_acquire(writer, &idx);
 			if (!buf)
 				break;
@@ -260,6 +337,14 @@ int kt_run(const struct kt_options *o) {
 				o->bp_count, hwst.brp_slots);
 			return 1;
 		}
+		if (o->alt_entry_count) {
+			uint32_t usable = hwst.brp_slots > 1u ? hwst.brp_slots - 1u : 0u;
+			if (1u + o->alt_entry_count > usable) {
+				fprintf(stderr, "entries %u exceed usable hardware BRP slots %u (1 reserved for trace)\n",
+					1u + o->alt_entry_count, usable);
+				return 1;
+			}
+		}
 	}
 	if (kt_prepare(&s, o))
 		return 1;
@@ -269,9 +354,15 @@ int kt_run(const struct kt_options *o) {
 	signal(SIGTERM, on_signal);
 	signal(SIGUSR1, on_signal);
 	setpriority(PRIO_PROCESS, 0, -20);
-	rc = kt_output_open(&s.output, o->out_path, &s.header, o->buf_mb);
+	s.shard_mb = o->shard_mb;
+	if (make_shard_path(o->out_path, 1, s.shard_path, sizeof(s.shard_path))) {
+		fprintf(stderr, "output path too long\n");
+		kt_maps_buf_free(&s.maps);
+		return 1;
+	}
+	rc = kt_output_open(&s.output, s.shard_mb ? s.shard_path : o->out_path, &s.header, o->buf_mb);
 	if (rc) {
-		fprintf(stderr, "open %s failed: %d\n", o->out_path, rc);
+		fprintf(stderr, "open %s failed: %d\n", s.shard_mb ? s.shard_path : o->out_path, rc);
 		kt_maps_buf_free(&s.maps);
 		return 1;
 	}
