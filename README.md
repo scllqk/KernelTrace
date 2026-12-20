@@ -14,12 +14,39 @@ KernelTrace 是一套面向 Android ARM64 的指令级跟踪与分析工具，�
 
 ![KernelTrace 实测吞吐量与采集耗时](docs/images/trace-speed.png)
 
+## 下载与安装（v0.1.7）
+
+最新发布：[KernelTrace v0.1.7](https://github.com/scllqk/KernelTrace/releases/latest)
+
+| Release 附件 | 平台 / 用途 |
+| --- | --- |
+| `ktrace.kpm` | Android ARM64 · KernelPatch 内核采集模块 |
+| `ktrace` | Android ARM64 · 设备端采集 CLI（生成 `.ktr`） |
+| `cortex-cli-mac-arm64` | macOS Apple Silicon · Cortex 离线分析 CLI（可重命名为 `cortex`） |
+| `cortex-gui-mac-arm64` | macOS Apple Silicon · Cortex 可视化分析 GUI |
+| `sha256sums.txt` | 以上附件的 SHA-256 校验和 |
+
+**配套要求**：`ktrace.kpm` 与 `ktrace` 必须使用同一版本（本页命令以 v0.1.7 为准）；分析 0.1.7 生成的分片、gzip `.ktr.gz` 或使用新增过滤/停止原因时，请使用同版本 Cortex。macOS 附件为 ad-hoc 签名且未经 Apple 公证，如被 Gatekeeper 拦截可执行 `xattr -d com.apple.quarantine <文件>`。本版本未附带 Windows 构建（Cortex 源码可在 Windows x64 上构建，GUI 需 WebView2）。
+
+设备端加载与检查（需要已安装 KernelPatch；`kpatch` 路径按实际环境调整）：
+
+```sh
+adb push ktrace ktrace.kpm /data/local/tmp/
+adb shell su -c 'chmod 755 /data/local/tmp/ktrace'
+adb shell su -c '/data/adb/modules/KPatch-Next/bin/kpatch kpm load /data/local/tmp/ktrace.kpm'
+adb shell su -c '/data/local/tmp/ktrace status'
+```
+
+Cortex 附件可直接运行，例如 `./cortex-cli-mac-arm64 info demo.ktr`（下文示例中的 `cortex` 即对应 CLI 附件）。
+
 ## ktrace · 设备端采集
 
 - **启动时机**　支持按 PID 跟踪已运行的进程，也能按包名或 UID 等待动态库加载，捕获 `JNI_OnLoad` 等启动早期调用
 - **采集范围**　支持按函数入口、模块或地址范围跟踪，可选择是否跟进子函数
 - **多线程与多次调用**　同一次采集可记录多个线程和多次入口调用，支持按调用次数、指令步数或时长结束
 - **执行现场**　记录 ARM64 指令、通用寄存器和 Q/V 向量寄存器变化，支持符号采集、内存快照和自定义快照规则
+- **多入口、分片与压缩（0.1.7）**　可同时追踪多个入口（符号/偏移/绝对地址，多线程并发）；支持按大小流式分片输出 `.ktr`，以及 gzip 压缩输出 `.ktr.gz`；Cortex 透明读取 `.gz`
+- **内存 ELF / JIT（0.1.7）**　`--mem-elf` 解析匿名映射或 memfd 中的 ELF；`--entry-va` 可在无模块名的可执行 VMA 中自动回退追踪 JIT/匿名代码
 
 加载 [`ktrace.kpm`][release] 后，可按 PID 采集下一次调用，也可用 `--launch` 强制停止并重新启动测试应用。下方偏移仅作示例
 
@@ -128,7 +155,7 @@ cortex decode demo.ktr --mem write --min-depth 1 --max-depth 3
 - 多入口：`--entry-extra <hex_off>`（相对模块基址）、`--entry-extra-va <hex_va>`、`--entry-extra-sym <sym>`（按 `so_name` 解析）；最多同时 `1 + 额外` 个入口，当前设备 3 个 BRP 槽中保留 1 个用于追踪、最多 2 个入口；仅 PID 模式，不能与 `--once/--no-follow/--module/--uid/--pkg` 同用；多入口模式会禁用原子指令外跳快捷路径。入口清空后由下一次单步或调度在其他 CPU 重新装载；互斥状态由硬件 BRP 槽位检测，多线程可同时追踪不同入口。
 - 分片：`--shard-mb <1..1024>`；记录按整条记录/落盘块边界滚动，第一片沿用 `--out` 路径，后续为 `<基名>.p0002.<扩展名>`；每片均有完整 header/trailer，非末片停止原因为 `shard`（Cortex `info` 显示 `stop: shard`，完整性为 `Complete`）。`stopped` 末尾追加 `shards=<片数>`；`--buf-mb` 越小分片越贴近阈值。
 - 压缩：`--gzip`（别名 `--compress`）在落盘完成后用 zlib 以流式 256KB 缓冲压缩为 gzip 文件，`--gzip-level <1..9>` 默认 6；与 `--shard-mb` 同用时每个分片各自压缩（如 `mshard.ktr.gz`、`mshard.ktr.p0002.gz`）。单文件时摘要追加 `gzip=<压缩后字节>`；步数/速率仍按未压缩 `.ktr` 语义。Cortex CLI/API/GUI 用 gzip magic 透明识别 `.gz`，自动解压到临时 `.ktr` 后分析（原路径保留显示；`.atr` 缓存会去掉 `.gz` 再换 `.atr` 后缀）。
-- 内存 ELF/JIT：PID 模式 `--entry-va` 在 `so_name` 不是映射文件时会按入口所在 VMA 自动建范围（匿名可执行/JIT 代码可直接追踪）；`--mem-elf <hex_va>` 指定内存中 ELF header 的虚拟地址，配合 `--entry-sym <sym>` 从 `/proc/<pid>/mem` 解析符号（支持 mapped section symtab 或 PT_DYNAMIC + DT_HASH/DT_GNU_HASH，范围取 PT_LOAD 可执行段）。`--mem-elf` 仅 PID 模式，不能与 `--entry/--module/--once/--no-follow/--uid/--pkg/--entry-extra*` 同用；`--mem-elf` 输出的 `module_base` 为该 ELF header 地址，快照/解码可用。
+- 内存 ELF/JIT：PID 模式 `--entry-va` 在 `so_name` 不是映射文件时会按入口所在 VMA 自动建范围（匿名可执行/JIT 代码可直接追踪）；入口地址必须位于目标进程可执行映射，`--entry-va 0` 或未映射地址会在启动前直接报错，不会进入等待。`--mem-elf <hex_va>` 指定内存中 ELF header 的虚拟地址，配合 `--entry-sym <sym>` 从 `/proc/<pid>/mem` 解析符号（支持 mapped section symtab 或 PT_DYNAMIC + DT_HASH/DT_GNU_HASH，范围取 PT_LOAD 可执行段）。`--mem-elf` 仅 PID 模式，不能与 `--entry/--module/--once/--no-follow/--uid/--pkg/--entry-extra*` 同用；`--mem-elf` 输出的 `module_base` 为该 ELF header 地址，快照/解码可用。
 - Cortex 上游：`breakpoint`/`condition`/`shard` 停止原因在 `cortex info` / 完整性判定中视为完整采集；`cortex decode` 新增过滤 `--pc <start[-end]>`（绝对 PC 或模块内偏移均可匹配）、`--reg <x0..x30|sp|lr|fp|nzcv> --equals <num>`、`--mem read|write|snapshot`、`--min-depth/--max-depth <N>`；快照/内存值以 little-endian 打印可打印 ASCII 预览（CLI 文本与 GUI StepAccesses 同步），GUI MetaModal 识别新停止原因。
 - ABI 升至 `2.9`，新增 `alt_entry_count/alt_entry_pc[]` 与 `KTRACE_STOP_SHARD`。改 Cortex 后需同时重建 CLI 与 GUI：`npm --prefix cortex/gui run release`（构建 workspace，包含 `cortex` CLI 与 `cortex-gui`）。
 
@@ -158,4 +185,4 @@ cortex --api 1 calls demo.atr --sort-by total_steps --page-size 10
 
 ![Cortex 的指令视图、寄存器变化和多线程时间线](docs/images/trace-view.png)
 
-[release]: https://github.com/SoyBeanMilkx/KernelTrace/releases/latest
+[release]: https://github.com/scllqk/KernelTrace/releases/latest
