@@ -63,3 +63,51 @@ jobs:
         with:
           name: ktrace-arm64
           path: out/
+
+  cortex-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Build Cortex frontend
+        working-directory: cortex/gui
+        run: |
+          npm ci
+          npm run build
+
+      - name: Build Cortex CLI and GUI (Windows x64)
+        run: cargo build --manifest-path cortex/Cargo.toml --workspace --release --locked --features tauri/custom-protocol
+
+      - name: Collect Windows artifacts
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force out | Out-Null
+          Copy-Item cortex/target/release/cortex.exe out/cortex-cli-win-x64.exe
+          Copy-Item cortex/target/release/cortex-gui.exe out/cortex-gui-win-x64.exe
+          $rows = Get-ChildItem out -Filter *.exe | Sort-Object Name | ForEach-Object {
+            $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
+            "$hash  $($_.Name)"
+          }
+          $rows | Set-Content -Path out/sha256sums-windows.txt -Encoding ascii
+          Get-ChildItem out | Format-Table Name, Length -AutoSize
+          Get-Content out/sha256sums-windows.txt
+
+      - name: Smoke test Windows CLI
+        shell: pwsh
+        run: |
+          & .\out\cortex-cli-win-x64.exe --help | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "cortex CLI --help failed ($LASTEXITCODE)" }
+          & .\out\cortex-cli-win-x64.exe --api 1 schema | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "cortex CLI schema failed ($LASTEXITCODE)" }
+          Write-Host "Windows CLI smoke test OK"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cortex-win-x64
+          path: out/
