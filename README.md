@@ -266,6 +266,12 @@ docs/       截图与图片
 .github/    GitHub Actions 构建流程
 ```
 
+## 鸣谢
+
+本项目基于 [SoyBeanMilkx/KernelTrace](https://github.com/SoyBeanMilkx/KernelTrace) 的原始实现进行适配与扩展，感谢原项目作者及所有贡献者。
+
+同时感谢 [bmax121/KernelPatch](https://github.com/bmax121/KernelPatch) 提供的内核模块框架。
+
 ## 相关链接
 
 - [Releases](https://github.com/scllqk/KernelTrace/releases/latest)
