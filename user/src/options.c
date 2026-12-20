@@ -748,6 +748,8 @@ int kt_parse_options(int argc, char **argv, struct kt_options *o) {
 			if (o->has_entry || !number(argv[i++], 16, UINT64_MAX, &o->entry, NULL))
 				return invalid(arg);
 			o->absolute = !strcmp(arg, "--entry-va");
+			if (o->absolute && !o->entry)
+				return invalid(arg);
 			o->has_entry = 1;
 		} else if (!strcmp(arg, "--range")) {
 			char *sep;

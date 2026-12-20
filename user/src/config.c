@@ -295,6 +295,18 @@ int kt_prepare(struct kt_session *session, const struct kt_options *o) {
 		}
 		cfg->alt_entry_count = o->alt_entry_count;
 
+		if (o->absolute && !cfg->entry_pc) {
+			fprintf(stderr, "--entry-va requires a nonzero address\n");
+			return 1;
+		}
+		if (o->absolute && cfg->entry_pc) {
+			struct ktrace_va_range evma;
+			if (kt_resolve_va_vma(o->pid, cfg->entry_pc, &evma) != 0) {
+				fprintf(stderr, "entry VA 0x%llx is not in an executable mapping\n",
+					(unsigned long long)cfg->entry_pc);
+				return 1;
+			}
+		}
 		if (cfg->entry_pc) {
 			uint64_t target_va = 0;
 			if (kt_probe_trampoline_target(o->pid, cfg->entry_pc, &target_va) == 0 &&
